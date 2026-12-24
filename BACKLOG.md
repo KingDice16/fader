@@ -11,6 +11,10 @@ Living feature & testing backlog for upcoming releases. Move completed items int
 - [ ] Test DPI scaling on 125% / 150% displays and multi-monitor taskbar positions.
 
 ## Next Up (`v0.4.0`)
+- [ ] **Opt-in Auto-Trigger UX & dedicated settings:**
+  - Do **not** auto-switch everything silently on startup by default (`auto_trigger = false` by default).
+  - Make **Auto** an explicit on/off toggle button in the header/mode strip **or** a dedicated fixed **`Auto`** mode you switch onto intentionally.
+  - Add a dedicated **Auto Settings** section in Settings (`Keys` → renamed/split or Settings area): default fallback mode, debounce delay, trigger priority (Running vs Focus), return-to-previous toggle, and per-mode trigger enable/disable.
 - [ ] Smooth fade/ramp transitions (e.g. 250ms) when switching modes so audio doesn't jump abruptly.
 - [ ] Audio output device switcher directly inside the Mixer header/footer (Headphones vs Speakers).
 - [ ] Per-app direct global hotkeys (e.g. dedicated Spotify Vol+/Vol-/Mute regardless of wheel target).
