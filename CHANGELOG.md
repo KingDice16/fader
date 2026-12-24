@@ -8,11 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Planned
-- Auto-switch volume mode when specific game executables launch/focus.
-- Smooth fade/ramp transitions when switching modes.
-- Per-app direct global hotkeys (Vol Up / Vol Down / Mute) independent of the hardware wheel.
-- Drag-to-reorder modes & horizontal overflow scroll when more than 5 modes exist.
-- GitHub Actions release workflow to publish `.exe` binaries automatically on version tags.
+- Smooth fade/ramp transitions (e.g. 250ms) when switching modes.
+- Audio output device switcher (Headphones vs Speakers) inside the Mixer.
+- Per-app direct global hotkeys independent of the hardware wheel.
+- Overflow/scrollable mode bank strip for >5 custom modes.
+- GitHub Actions workflow to build & attach Windows release `.exe` automatically on `v*` tags.
+
+## [0.3.0] - 2026-12-24
+
+### Added
+- **Smart Categories (`src/smart.rs`):** Automatic app categorization for `@game_comp`, `@game_story`, `@music`, `@social`, and `@browser`, plus install-path heuristic detection for unlisted games (`\steamapps\common\`, `\Epic Games\`, `\XboxGames\`, `\GOG Galaxy\Games\`, `\Games\`, `\Riot Games\`). Click any app's category label to re-categorize it persistently under `[categories]` in `config.toml`.
+- **Browser Website Rules (`site:<keyword>`):** Match visible browser window titles (e.g. `site:youtube`) to apply site-specific volume rules above generic `@browser` rules. Added quick-add chips (`@comp`, `@story`, `@music`, `@social`, `@browser`, `YouTube`) in the Mode Editor.
+- **Auto-Trigger Modes & New-Session Enforcement:** Modes can automatically trigger when matching apps/categories are **Running** or **Focused**, with game-over-media priority, 2s debounce, automatic restore of the previous mode when closed, manual-override hold, and silent rule enforcement on newly spawned audio sessions. Toggleable in **Wheel & Keys** and the tray menu.
+- **Adaptive `Auto` Front Tab:** Opens on a smart summary showing currently running apps grouped by detected category, with suggested volumes (`Smart default` or `Learned (N)` using lightweight EMA usage history in `[history]`), one-click **Apply mix**, opt-in **Auto-apply on open**, and **Reset history**.
+- **Drag-and-Drop Linked Volume Groups:** Drag any app row by its `⋮⋮` handle onto another app or group row to link them into a single shared volume slider with average readout, group mute, and one-click unlink (`×`). Persisted in `[groups]`.
+- Added 4 unit tests in `src/smart.rs` covering category detection/overrides, `site:` rule priority, auto-trigger priority, and EMA history learning (9/9 total passing).
+
+### Changed
+- Default modes (`Balanced`, `Competitive`, `Story`, `Chill`) now use smart category rules out of the box while remaining backward-compatible with `v0.2.0` configs via `#[serde(default)]`.
+- Background audio worker now checks sessions every 750ms while hidden so auto-triggers and new-session enforcement stay active with minimal idle CPU.
 
 ## [0.2.0] - 2026-12-24
 

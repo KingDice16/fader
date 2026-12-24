@@ -5,6 +5,7 @@ mod audio;
 mod config;
 mod input;
 mod osd;
+mod smart;
 mod tray;
 mod ui;
 

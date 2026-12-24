@@ -6,15 +6,22 @@ use crate::audio::{
     resolve_friendly_name, AudioCommand, AudioFeedback, AudioHandle, AudioSnapshot,
 };
 use crate::config::{
-    parse_hex_color, Config, Hotkey, WheelTarget, MODE_COLORS, TARGET_ACTIVE, TARGET_OTHERS,
+    parse_hex_color, Config, Hotkey, VolumeGroup, WheelTarget, MODE_COLORS, SITE_PREFIX,
+    TARGET_ACTIVE, TARGET_BROWSER, TARGET_GAME_COMP, TARGET_GAME_STORY, TARGET_MUSIC,
+    TARGET_OTHERS, TARGET_SOCIAL,
 };
 use crate::input::{decode_action, InputAction};
 use crate::osd::OsdWindow;
+use crate::smart::{
+    current_context_key, detect_category, pick_auto_trigger, record_usage_sample, suggest_for_app,
+};
 use crate::tray::{
     TrayIcon, CMD_MODE_BASE, CMD_MUTE_MASTER, CMD_OPEN_CONFIG, CMD_QUIT, CMD_SHOW_MIXER,
-    CMD_TOGGLE_STARTUP, WM_TRAY_ICON,
+    CMD_TOGGLE_AUTO_TRIGGER, CMD_TOGGLE_STARTUP, WM_TRAY_ICON,
 };
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -412,6 +419,14 @@ unsafe fn icon_copy(r: &Renderer, cx: f32, cy: f32, col: &ID2D1SolidColorBrush) 
     r.stroke_round(RectF::new(cx - 1.5, cy - 1.5, cx + 4.5, cy + 4.8), 1.0, col, 1.2);
 }
 
+unsafe fn icon_grip(r: &Renderer, cx: f32, cy: f32, col: &ID2D1SolidColorBrush) {
+    for row in [-4.0f32, 0.0, 4.0] {
+        for dx in [-2.2f32, 2.2] {
+            r.fill_circle(cx + dx, cy + row, 1.1, col);
+        }
+    }
+}
+
 /// Hardware studio fader with calibrated tick marks, recessed slot, live segmented VU peak LED bar,
 /// and machined rectangular fader cap.
 unsafe fn draw_fader(
@@ -525,6 +540,7 @@ pub struct AppController {
     pub tab: Tab,
     pub pinned: bool,
     pub visible: bool,
+    pub scroll_auto: f32,
     pub scroll_mixer: f32,
     pub scroll_modes: f32,
     pub scroll_bindings: f32,
@@ -536,7 +552,15 @@ pub struct AppController {
     pub tracking_mouse: bool,
     pub dragging: DragTarget,
     pub hit_zones: Vec<HitZone>,
+    pub drop_targets: Vec<(RectF, String)>, // (rect, "group:<id>" or "app:<key>")
     pub icon_cmds: Vec<IconDrawCmd>,
+    pub seen_sessions: HashSet<String>,
+    pub auto_prev_mode_id: Option<String>,
+    pub auto_active_mode_id: Option<String>,
+    pub auto_manual_hold_id: Option<String>,
+    pub auto_pending_mode_id: Option<String>,
+    pub auto_pending_since: Instant,
+    pub last_drag_sample: Option<(String, u8, bool)>,
 }
 
 impl AppController {
@@ -622,9 +646,10 @@ impl AppController {
                 osd,
                 recording_flag,
                 pending_feedback,
-                tab: Tab::Mixer,
+                tab: Tab::Auto,
                 pinned: false,
                 visible: false,
+                scroll_auto: 0.0,
                 scroll_mixer: 0.0,
                 scroll_modes: 0.0,
                 scroll_bindings: 0.0,
@@ -636,7 +661,15 @@ impl AppController {
                 tracking_mouse: false,
                 dragging: DragTarget::None,
                 hit_zones: Vec::new(),
+                drop_targets: Vec::new(),
                 icon_cmds: Vec::new(),
+                seen_sessions: HashSet::new(),
+                auto_prev_mode_id: None,
+                auto_active_mode_id: None,
+                auto_manual_hold_id: None,
+                auto_pending_mode_id: None,
+                auto_pending_since: Instant::now(),
+                last_drag_sample: None,
             });
 
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(ctrl) as isize);
@@ -665,6 +698,10 @@ impl AppController {
             if let Some(a) = &self.audio {
                 a.set_fast_polling(true);
                 a.send(AudioCommand::ForceRefresh);
+            }
+            let auto_apply = self.config.lock().map(|c| c.auto_apply_on_open).unwrap_or(false);
+            if auto_apply {
+                self.apply_auto_mix();
             }
             let _ = InvalidateRect(self.hwnd, None, false);
         }
@@ -730,12 +767,17 @@ impl AppController {
     }
 
     fn apply_mode_by_id(&mut self, id: &str) {
-        let mode_opt = {
+        self.apply_mode_internal(id, false, true);
+    }
+
+    fn apply_mode_internal(&mut self, id: &str, quiet: bool, user_initiated: bool) {
+        let payload = {
             if let Ok(mut cfg) = self.config.lock() {
                 if let Some(m) = cfg.modes.iter().find(|m| m.id == id).cloned() {
                     cfg.active_mode_id = Some(m.id.clone());
+                    let cats = cfg.categories.clone();
                     let _ = cfg.save();
-                    Some(m)
+                    Some((m, cats))
                 } else {
                     None
                 }
@@ -743,14 +785,242 @@ impl AppController {
                 None
             }
         };
-        if let Some(mode) = mode_opt {
+        if let Some((mode, categories)) = payload {
+            if user_initiated && self.auto_active_mode_id.is_some() {
+                // Remember manual choice so auto-trigger won't fight the user until app closes.
+                self.auto_manual_hold_id = self.auto_active_mode_id.clone();
+            }
             if let Some(audio) = &self.audio {
-                audio.send(AudioCommand::ApplyMode { mode });
+                audio.send(AudioCommand::ApplyMode {
+                    mode,
+                    categories,
+                    quiet,
+                });
             }
             self.update_tooltip();
             unsafe {
                 let _ = InvalidateRect(self.hwnd, None, false);
             }
+        }
+    }
+
+    fn on_audio_tick(&mut self) {
+        let snap = self.audio.as_ref().map(|a| a.get_snapshot()).unwrap_or_default();
+        let current_keys: HashSet<String> = snap
+            .apps
+            .iter()
+            .filter(|a| a.key != "__system__")
+            .map(|a| a.key.clone())
+            .collect();
+
+        // 1. New-session enforcement: apply active mode silently to newly opened apps.
+        let has_new = !self.seen_sessions.is_empty()
+            && current_keys.iter().any(|k| !self.seen_sessions.contains(k));
+        self.seen_sessions = current_keys;
+        if has_new {
+            let active = self.config.lock().ok().and_then(|c| {
+                let id = c.active_mode_id.clone()?;
+                let mode = c.modes.iter().find(|m| m.id == id).cloned()?;
+                Some((mode, c.categories.clone()))
+            });
+            if let Some((mode, categories)) = active {
+                if let Some(audio) = &self.audio {
+                    audio.send(AudioCommand::ApplyMode {
+                        mode,
+                        categories,
+                        quiet: true,
+                    });
+                }
+            }
+        }
+
+        // 2. Auto-trigger mode switching with 2s debounce, return-to-previous, and manual hold.
+        let (enabled, trigger_match) = {
+            let Ok(cfg) = self.config.lock() else { return };
+            if !cfg.auto_trigger {
+                return;
+            }
+            let running: Vec<(String, String, String)> = snap
+                .apps
+                .iter()
+                .filter(|a| a.key != "__system__")
+                .map(|a| (a.exe_name.clone(), a.exe_path.clone(), a.display_name.clone()))
+                .collect();
+            let m = pick_auto_trigger(&cfg.modes, &running, &snap.foreground_exe, &cfg.categories)
+                .map(|(mode, lbl)| (mode.id.clone(), mode.name.clone(), lbl));
+            (cfg.auto_trigger, m)
+        };
+        if !enabled {
+            return;
+        }
+
+        match trigger_match {
+            Some((target_id, target_name, app_lbl)) => {
+                // Respect user's manual override while this same trigger stays active.
+                if self.auto_manual_hold_id.as_deref() == Some(target_id.as_str()) {
+                    return;
+                }
+                if self.auto_active_mode_id.as_deref() == Some(target_id.as_str()) {
+                    self.auto_pending_mode_id = None;
+                    return;
+                }
+                if self.auto_pending_mode_id.as_deref() != Some(target_id.as_str()) {
+                    self.auto_pending_mode_id = Some(target_id);
+                    self.auto_pending_since = Instant::now();
+                    return;
+                }
+                if self.auto_pending_since.elapsed() >= Duration::from_secs(2) {
+                    if self.auto_active_mode_id.is_none() {
+                        self.auto_prev_mode_id =
+                            self.config.lock().ok().and_then(|c| c.active_mode_id.clone());
+                    }
+                    self.auto_active_mode_id = Some(target_id.clone());
+                    self.auto_manual_hold_id = None;
+                    self.auto_pending_mode_id = None;
+                    self.apply_mode_internal(&target_id, true, false);
+                    self.push_osd(AudioFeedback {
+                        title: format!("Auto: {target_name}"),
+                        subtitle: app_lbl,
+                        volume: 100,
+                        muted: false,
+                        color: Some(COL_AMBER),
+                    });
+                }
+            }
+            None => {
+                self.auto_pending_mode_id = None;
+                self.auto_manual_hold_id = None;
+                if self.auto_active_mode_id.is_some() {
+                    self.auto_active_mode_id = None;
+                    if let Some(prev_id) = self.auto_prev_mode_id.take() {
+                        self.apply_mode_internal(&prev_id, true, false);
+                        let prev_name = self
+                            .config
+                            .lock()
+                            .ok()
+                            .and_then(|c| c.modes.iter().find(|m| m.id == prev_id).map(|m| m.name.clone()))
+                            .unwrap_or_else(|| "Previous".to_string());
+                        self.push_osd(AudioFeedback {
+                            title: format!("Restored: {prev_name}"),
+                            subtitle: "Auto-trigger ended".to_string(),
+                            volume: 100,
+                            muted: false,
+                            color: Some(COL_AMBER),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_auto_mix(&mut self) {
+        let snap = self.audio.as_ref().map(|a| a.get_snapshot()).unwrap_or_default();
+        let (targets, ctx_lbl) = {
+            let Ok(cfg) = self.config.lock() else { return };
+            let running: Vec<(String, String)> = snap
+                .apps
+                .iter()
+                .filter(|a| a.key != "__system__")
+                .map(|a| (a.exe_name.clone(), a.exe_path.clone()))
+                .collect();
+            let ctx = current_context_key(&running, &cfg.categories);
+            let mut targets = Vec::new();
+            for app in &snap.apps {
+                if app.key == "__system__" {
+                    continue;
+                }
+                let cat = detect_category(&app.exe_name, &app.exe_path, &cfg.categories);
+                let (vol, mute, _) = suggest_for_app(&cfg, &ctx, &app.key, cat);
+                targets.push((app.key.clone(), vol, mute));
+            }
+            (targets, format!("Auto-Mix ({ctx})"))
+        };
+        if let Some(audio) = &self.audio {
+            audio.send(AudioCommand::ApplyMix {
+                targets,
+                label: ctx_lbl,
+            });
+        }
+    }
+
+    fn link_apps(&mut self, src_key: &str, target_spec: &str) {
+        if src_key == "__system__" {
+            return;
+        }
+        let mut feedback = None;
+        if let Ok(mut cfg) = self.config.lock() {
+            if let Some(group_id) = target_spec.strip_prefix("group:") {
+                // Remove src from any other group first
+                for g in &mut cfg.groups {
+                    if g.id != group_id {
+                        g.members.retain(|m| m != src_key);
+                    }
+                }
+                if let Some(g) = cfg.groups.iter_mut().find(|g| g.id == group_id) {
+                    if !g.members.iter().any(|m| m == src_key) {
+                        g.members.push(src_key.to_string());
+                    }
+                    let names: Vec<String> = g
+                        .members
+                        .iter()
+                        .map(|m| resolve_friendly_name(m, ""))
+                        .collect();
+                    g.name = names.join(" + ");
+                    feedback = Some(g.name.clone());
+                }
+                cfg.groups.retain(|g| g.members.len() >= 2);
+            } else if let Some(dst_key) = target_spec.strip_prefix("app:") {
+                if dst_key == src_key || dst_key == "__system__" {
+                    return;
+                }
+                for g in &mut cfg.groups {
+                    g.members.retain(|m| m != src_key && m != dst_key);
+                }
+                cfg.groups.retain(|g| g.members.len() >= 2);
+                let name = format!(
+                    "{} + {}",
+                    resolve_friendly_name(src_key, ""),
+                    resolve_friendly_name(dst_key, "")
+                );
+                let id = format!("grp-{}", cfg.groups.len() + 1);
+                cfg.groups.push(VolumeGroup {
+                    id,
+                    name: name.clone(),
+                    members: vec![src_key.to_string(), dst_key.to_string()],
+                });
+                feedback = Some(name);
+            }
+            let _ = cfg.save();
+        }
+        if let Some(name) = feedback {
+            self.push_osd(AudioFeedback {
+                title: "Linked slider".to_string(),
+                subtitle: name,
+                volume: 100,
+                muted: false,
+                color: Some(COL_AMBER),
+            });
+        }
+    }
+
+    fn flush_drag_history(&mut self) {
+        let Some((key, vol, mute)) = self.last_drag_sample.take() else {
+            return;
+        };
+        if key == "__system__" {
+            return;
+        }
+        let snap = self.audio.as_ref().map(|a| a.get_snapshot()).unwrap_or_default();
+        if let Ok(mut cfg) = self.config.lock() {
+            let running: Vec<(String, String)> = snap
+                .apps
+                .iter()
+                .filter(|a| a.key != "__system__")
+                .map(|a| (a.exe_name.clone(), a.exe_path.clone()))
+                .collect();
+            let ctx = current_context_key(&running, &cfg.categories);
+            record_usage_sample(&mut cfg, &ctx, &key, vol, mute);
+            let _ = cfg.save();
         }
     }
 
@@ -1007,12 +1277,115 @@ impl AppController {
                         volume: frac,
                     });
                 }
+                self.last_drag_sample = Some((key.clone(), (frac * 100.0).round() as u8, false));
                 self.dragging = DragTarget::AppSlider {
                     key,
                     rect: zone.rect,
                 };
                 unsafe {
                     let _ = SetCapture(self.hwnd);
+                }
+            }
+            HitAction::AppDragHandle(key) => {
+                self.dragging = DragTarget::AppRow { key };
+                unsafe {
+                    let _ = SetCapture(self.hwnd);
+                }
+            }
+            HitAction::CycleAppCategory { exe, path } => {
+                if let Ok(mut cfg) = self.config.lock() {
+                    let cur = detect_category(&exe, &path, &cfg.categories);
+                    let next = cur.next();
+                    cfg.categories
+                        .insert(exe.to_ascii_lowercase(), next.target_tag().to_string());
+                    let _ = cfg.save();
+                }
+            }
+            HitAction::GroupMute(group_id) => {
+                let keys = self.config.lock().ok().and_then(|c| {
+                    c.groups
+                        .iter()
+                        .find(|g| g.id == group_id)
+                        .map(|g| g.members.clone())
+                });
+                if let Some(keys) = keys {
+                    if let Some(a) = &self.audio {
+                        a.send(AudioCommand::ToggleGroupMute { keys });
+                    }
+                }
+            }
+            HitAction::GroupSlider(group_id) => {
+                let members = self
+                    .config
+                    .lock()
+                    .ok()
+                    .and_then(|c| {
+                        c.groups
+                            .iter()
+                            .find(|g| g.id == group_id)
+                            .map(|g| g.members.clone())
+                    })
+                    .unwrap_or_default();
+                let frac = zone.rect.frac_x(x);
+                if let Some(a) = &self.audio {
+                    a.send(AudioCommand::SetGroupVolume {
+                        keys: members.clone(),
+                        volume: frac,
+                    });
+                }
+                self.dragging = DragTarget::GroupSlider {
+                    members,
+                    rect: zone.rect,
+                };
+                unsafe {
+                    let _ = SetCapture(self.hwnd);
+                }
+            }
+            HitAction::Ungroup(group_id) => {
+                if let Ok(mut cfg) = self.config.lock() {
+                    cfg.groups.retain(|g| g.id != group_id);
+                    let _ = cfg.save();
+                }
+            }
+            HitAction::ApplyAutoMix => self.apply_auto_mix(),
+            HitAction::ToggleAutoApplyOnOpen => {
+                if let Ok(mut cfg) = self.config.lock() {
+                    cfg.auto_apply_on_open = !cfg.auto_apply_on_open;
+                    let _ = cfg.save();
+                }
+            }
+            HitAction::ResetHistory => {
+                if let Ok(mut cfg) = self.config.lock() {
+                    cfg.history.clear();
+                    let _ = cfg.save();
+                }
+                self.push_osd(AudioFeedback {
+                    title: "History cleared".to_string(),
+                    subtitle: "Using Smart defaults".to_string(),
+                    volume: 100,
+                    muted: false,
+                    color: Some(COL_AMBER),
+                });
+            }
+            HitAction::ToggleAutoTrigger => {
+                if let Ok(mut cfg) = self.config.lock() {
+                    cfg.auto_trigger = !cfg.auto_trigger;
+                    let _ = cfg.save();
+                }
+                self.auto_active_mode_id = None;
+                self.auto_pending_mode_id = None;
+                self.auto_manual_hold_id = None;
+            }
+            HitAction::EditorToggleTrigger(target) => {
+                if let Some(ed) = &mut self.editor {
+                    ed.toggle_trigger(&target);
+                }
+            }
+            HitAction::EditorCycleTriggerMode(index) => {
+                if let Some(ed) = &mut self.editor {
+                    if let Some(tr) = ed.triggers.get_mut(index) {
+                        tr.on = tr.on.toggle();
+                    }
                 }
             }
             HitAction::QuickAddToMode {
@@ -1131,7 +1504,10 @@ impl AppController {
                 if let Some(ed) = &mut self.editor {
                     let raw = ed.custom_exe_input.trim().to_string();
                     if !raw.is_empty() {
-                        let target = if raw.starts_with('@') || raw.to_ascii_lowercase().ends_with(".exe") {
+                        let target = if raw.starts_with('@')
+                            || raw.to_ascii_lowercase().starts_with(SITE_PREFIX)
+                            || raw.to_ascii_lowercase().ends_with(".exe")
+                        {
                             raw.clone()
                         } else {
                             format!("{raw}.exe")
@@ -1242,7 +1618,25 @@ impl AppController {
             DragTarget::AppSlider { key, rect } => {
                 let frac = rect.frac_x(x);
                 if let Some(a) = &self.audio {
-                    a.send(AudioCommand::SetAppVolume { key, volume: frac });
+                    a.send(AudioCommand::SetAppVolume {
+                        key: key.clone(),
+                        volume: frac,
+                    });
+                }
+                self.last_drag_sample = Some((key, (frac * 100.0).round() as u8, false));
+            }
+            DragTarget::GroupSlider { members, rect, .. } => {
+                let frac = rect.frac_x(x);
+                if let Some(a) = &self.audio {
+                    a.send(AudioCommand::SetGroupVolume {
+                        keys: members,
+                        volume: frac,
+                    });
+                }
+            }
+            DragTarget::AppRow { .. } => {
+                unsafe {
+                    let _ = InvalidateRect(self.hwnd, None, false);
                 }
             }
             DragTarget::EditorMasterSlider(rect) => {
@@ -1273,6 +1667,7 @@ impl AppController {
 
     fn render(&mut self, dst_dc: HDC) {
         self.hit_zones.clear();
+        self.drop_targets.clear();
         self.icon_cmds.clear();
 
         let cfg = self.config.lock().map(|c| c.clone()).unwrap_or_default();
@@ -1409,9 +1804,10 @@ impl AppController {
             let tab_y = bank_y + bank_h;
             let tab_h = 32.0;
             let tabs = [
-                (Tab::Mixer, "Mixer", 56.0),
-                (Tab::Modes, "Modes", 60.0),
-                (Tab::Bindings, "Wheel & Keys", 96.0),
+                (Tab::Auto, "Auto", 46.0),
+                (Tab::Mixer, "Mixer", 50.0),
+                (Tab::Modes, "Modes", 54.0),
+                (Tab::Bindings, "Wheel & Keys", 92.0),
             ];
             let mut tx = PAD_X;
             for (t, label, tw) in tabs {
@@ -1438,6 +1834,24 @@ impl AppController {
             let content_bot = WIN_H - 30.0;
 
             match self.tab {
+                Tab::Auto => {
+                    self.render_auto(
+                        &cfg,
+                        &snap,
+                        content_top,
+                        content_bot,
+                        &band,
+                        &well,
+                        &hover,
+                        &line,
+                        &ink,
+                        &ink_sec,
+                        &ink_dim,
+                        &amber,
+                        &amber_soft,
+                        &red,
+                    );
+                }
                 Tab::Mixer => {
                     self.render_mixer(
                         &cfg,
@@ -1556,6 +1970,195 @@ impl AppController {
 
             self.renderer.present(dst_dc);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn render_auto(
+        &mut self,
+        cfg: &Config,
+        snap: &AudioSnapshot,
+        top: f32,
+        bot: f32,
+        band: &ID2D1SolidColorBrush,
+        well: &ID2D1SolidColorBrush,
+        hover: &ID2D1SolidColorBrush,
+        line: &ID2D1SolidColorBrush,
+        ink: &ID2D1SolidColorBrush,
+        ink_sec: &ID2D1SolidColorBrush,
+        ink_dim: &ID2D1SolidColorBrush,
+        amber: &ID2D1SolidColorBrush,
+        amber_soft: &ID2D1SolidColorBrush,
+        red: &ID2D1SolidColorBrush,
+    ) {
+        let r = &self.renderer;
+        let running: Vec<(String, String)> = snap
+            .apps
+            .iter()
+            .filter(|a| a.key != "__system__")
+            .map(|a| (a.exe_name.clone(), a.exe_path.clone()))
+            .collect();
+        let ctx = current_context_key(&running, &cfg.categories);
+        let ctx_title = match ctx.as_str() {
+            "comp" => "Competitive session detected",
+            "story" => "Story game session detected",
+            "music" => "Music session detected",
+            "social" => "Social / voice session detected",
+            "browser" => "Browser session detected",
+            _ => "Desktop mix",
+        };
+
+        // Context header band with one-click Apply mix
+        let hdr_h = 56.0;
+        r.fill_rect(RectF::new(1.0, top, WIN_W - 1.0, top + hdr_h), band);
+        r.text(ctx_title, RectF::new(PAD_X, top + 8.0, 290.0, top + 30.0), &r.fmt_body_bold, ink);
+        let sub = format!("{} app(s) open", running.len());
+        r.text(&sub, RectF::new(PAD_X, top + 28.0, 250.0, top + 46.0), &r.fmt_small, ink_dim);
+
+        let apply_r = RectF::new(WIN_W - 118.0, top + 14.0, WIN_W - PAD_X, top + 42.0);
+        r.fill_round(apply_r, RAD_CTRL, amber_soft);
+        r.stroke_round(apply_r, RAD_CTRL, amber, 1.0);
+        r.text("Apply mix", apply_r, &r.fmt_small_center, amber);
+        self.hit_zones.push(HitZone {
+            rect: apply_r,
+            action: HitAction::ApplyAutoMix,
+        });
+        r.hline(0.0, WIN_W, top + hdr_h, line, 1.0);
+
+        // Quick toggles row
+        let opt_y = top + hdr_h;
+        let opt_h = 34.0;
+        let sw_r = RectF::new(PAD_X, opt_y + 8.0, PAD_X + 34.0, opt_y + 26.0);
+        draw_switch(r, sw_r, cfg.auto_apply_on_open, amber, well, line, ink);
+        r.text("Auto-apply on open", RectF::new(PAD_X + 42.0, opt_y, 210.0, opt_y + opt_h), &r.fmt_small, ink_sec);
+        self.hit_zones.push(HitZone {
+            rect: RectF::new(PAD_X, opt_y, 200.0, opt_y + opt_h),
+            action: HitAction::ToggleAutoApplyOnOpen,
+        });
+
+        let rst_r = RectF::new(WIN_W - 114.0, opt_y + 6.0, WIN_W - PAD_X, opt_y + opt_h - 6.0);
+        if rst_r.contains(self.hover_x, self.hover_y) {
+            r.fill_round(rst_r, RAD_CTRL, hover);
+        } else {
+            r.stroke_round(rst_r, RAD_CTRL, line, 1.0);
+        }
+        r.text("Reset history", rst_r, &r.fmt_small_center, ink_sec);
+        self.hit_zones.push(HitZone {
+            rect: rst_r,
+            action: HitAction::ResetHistory,
+        });
+        r.hline(PAD_X, WIN_W - PAD_X, opt_y + opt_h, line, 1.0);
+
+        // Build sorted app list by category
+        let mut items: Vec<_> = snap
+            .apps
+            .iter()
+            .filter(|a| a.key != "__system__")
+            .map(|a| {
+                let cat = detect_category(&a.exe_name, &a.exe_path, &cfg.categories);
+                (cat, a)
+            })
+            .collect();
+        items.sort_by_key(|(cat, a)| (cat.sort_rank(), a.display_name.to_ascii_lowercase()));
+
+        let list_top = opt_y + opt_h;
+        let row_h = 56.0;
+        let max_scroll = (items.len() as f32 * row_h - (bot - list_top)).max(0.0);
+        self.scroll_auto = self.scroll_auto.clamp(0.0, max_scroll);
+
+        r.rt.PushAxisAlignedClip(
+            &D2D_RECT_F {
+                left: 0.0,
+                top: list_top,
+                right: WIN_W,
+                bottom: bot,
+            },
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        );
+
+        if items.is_empty() {
+            r.text(
+                "Open Spotify, Discord, a browser, or a game to preview smart levels.",
+                RectF::new(24.0, list_top + 48.0, WIN_W - 24.0, list_top + 88.0),
+                &r.fmt_small_center,
+                ink_sec,
+            );
+        }
+
+        for (i, (cat, app)) in items.iter().enumerate() {
+            let y = list_top + i as f32 * row_h - self.scroll_auto;
+            if y + row_h < list_top || y > bot {
+                continue;
+            }
+            let (sug_vol, sug_mute, samples) = suggest_for_app(cfg, &ctx, &app.key, *cat);
+
+            if app.icon_raw != 0 && y + 19.0 >= list_top && y + 37.0 <= bot {
+                self.icon_cmds.push(IconDrawCmd {
+                    hicon: app.icon_raw,
+                    x: PAD_X as i32,
+                    y: (y + 20.0) as i32,
+                    size: 16,
+                });
+            }
+
+            r.text(
+                &app.display_name,
+                RectF::new(42.0, y + 6.0, 265.0, y + 28.0),
+                &r.fmt_body_bold,
+                ink,
+            );
+
+            // Clickable category label
+            let cat_lbl = cat.label();
+            let cw = (cat_lbl.len() as f32 * 6.5 + 12.0).max(52.0);
+            let cat_r = RectF::new(42.0, y + 29.0, 42.0 + cw, y + 47.0);
+            r.fill_round(cat_r, 4.0, well);
+            r.text(cat_lbl, cat_r, &r.fmt_mono_center, ink_sec);
+            if y + 29.0 >= list_top - 4.0 && y + 47.0 <= bot + 4.0 {
+                self.hit_zones.push(HitZone {
+                    rect: cat_r,
+                    action: HitAction::CycleAppCategory {
+                        exe: app.exe_name.clone(),
+                        path: app.exe_path.clone(),
+                    },
+                });
+            }
+
+            let src_txt = if samples >= 3 {
+                format!("Learned ({samples})")
+            } else {
+                "Smart default".to_string()
+            };
+            r.text(
+                &src_txt,
+                RectF::new(42.0 + cw + 8.0, y + 29.0, 280.0, y + 47.0),
+                &r.fmt_small,
+                if samples >= 3 { amber } else { ink_dim },
+            );
+
+            // Current -> Suggested readout
+            let cur_lbl = if app.muted {
+                "Mute".to_string()
+            } else {
+                format!("{}%", (app.volume * 100.0).round() as u8)
+            };
+            let sug_lbl = if sug_mute {
+                "Mute".to_string()
+            } else {
+                format!("{sug_vol}%")
+            };
+            r.text(
+                &format!("{cur_lbl} -> {sug_lbl}"),
+                RectF::new(WIN_W - 134.0, y + 12.0, WIN_W - PAD_X, y + 40.0),
+                &r.fmt_mono_right,
+                if sug_mute { red } else { amber },
+            );
+
+            if i + 1 < items.len() {
+                r.hline(42.0, WIN_W - PAD_X, y + row_h, line, 1.0);
+            }
+        }
+
+        r.rt.PopAxisAlignedClip();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1695,12 +2298,33 @@ impl AppController {
 
         r.hline(PAD_X, WIN_W - PAD_X, wy + wh, line, 1.0);
 
-        // 3. Flat Hairline-Separated App Fader Strips (zero card-per-row boxing!)
+        // 3. Linked Volume Groups + Flat Hairline-Separated App Fader Strips
         let list_top = wy + wh;
         let row_h = 72.0;
-        let total_h = snap.apps.len() as f32 * row_h;
+        let grouped_keys: HashSet<String> = cfg
+            .groups
+            .iter()
+            .flat_map(|g| g.members.iter().cloned())
+            .collect();
+        let active_groups: Vec<&VolumeGroup> = cfg
+            .groups
+            .iter()
+            .filter(|g| g.members.iter().any(|m| snap.apps.iter().any(|a| &a.key == m)))
+            .collect();
+        let ungrouped_apps: Vec<_> = snap
+            .apps
+            .iter()
+            .filter(|a| !grouped_keys.contains(&a.key))
+            .collect();
+
+        let total_rows = active_groups.len() + ungrouped_apps.len();
+        let total_h = total_rows as f32 * row_h;
         let max_scroll = (total_h - (bot - list_top)).max(0.0);
         self.scroll_mixer = self.scroll_mixer.clamp(0.0, max_scroll);
+        let dragging_row_key = match &self.dragging {
+            DragTarget::AppRow { key } => Some(key.clone()),
+            _ => None,
+        };
 
         r.rt.PushAxisAlignedClip(
             &D2D_RECT_F {
@@ -1712,7 +2336,7 @@ impl AppController {
             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
         );
 
-        if snap.apps.is_empty() {
+        if total_rows == 0 {
             r.text(
                 "No audio sessions yet. Play audio in Spotify, Discord, or a game.",
                 RectF::new(24.0, list_top + 48.0, WIN_W - 24.0, list_top + 88.0),
@@ -1721,16 +2345,149 @@ impl AppController {
             );
         }
 
-        for (i, app) in snap.apps.iter().enumerate() {
-            let y = list_top + i as f32 * row_h - self.scroll_mixer;
+        let mut row_idx = 0usize;
+
+        // Render linked Volume Group sliders first
+        for group in &active_groups {
+            let y = list_top + row_idx as f32 * row_h - self.scroll_mixer;
+            row_idx += 1;
+            if y + row_h < list_top || y > bot {
+                continue;
+            }
+            let row_rect = RectF::new(PAD_X - 4.0, y + 2.0, WIN_W - PAD_X + 4.0, y + row_h - 2.0);
+            let is_drop_hov = dragging_row_key.is_some() && row_rect.contains(self.hover_x, self.hover_y);
+            if is_drop_hov {
+                r.fill_round(row_rect, RAD_CTRL, amber_soft);
+                r.stroke_round(row_rect, RAD_CTRL, amber, 1.2);
+            }
+            self.drop_targets.push((row_rect, format!("group:{}", group.id)));
+
+            // Average volume / peak across active members
+            let mut sum_v = 0.0f32;
+            let mut max_p = 0.0f32;
+            let mut count = 0usize;
+            let mut all_muted = true;
+            for m in &group.members {
+                if let Some(a) = snap.apps.iter().find(|a| &a.key == m) {
+                    sum_v += a.volume;
+                    max_p = max_p.max(a.peak);
+                    all_muted &= a.muted;
+                    count += 1;
+                }
+            }
+            let avg_vol = if count > 0 { sum_v / count as f32 } else { 0.0 };
+
+            icon_wheel(r, PAD_X + 12.0, y + 24.0, amber);
+            r.text(
+                &group.name,
+                RectF::new(50.0, y + 7.0, WIN_W - 122.0, y + 26.0),
+                &r.fmt_body_bold,
+                ink,
+            );
+            r.text(
+                if is_drop_hov { "Drop to add to group" } else { "Linked group" },
+                RectF::new(50.0, y + 22.0, WIN_W - 122.0, y + 36.0),
+                &r.fmt_mono,
+                amber,
+            );
+
+            let can_hit = y + 8.0 >= list_top - 8.0 && y + 32.0 <= bot + 8.0;
+            let ug_r = RectF::new(WIN_W - 116.0, y + 8.0, WIN_W - 90.0, y + 30.0);
+            if ug_r.contains(self.hover_x, self.hover_y) {
+                r.fill_round(ug_r, RAD_CTRL, red_soft);
+            }
+            icon_close(r, (ug_r.l + ug_r.r) * 0.5, (ug_r.t + ug_r.b) * 0.5, 4.0, ink_sec);
+            if can_hit {
+                self.hit_zones.push(HitZone {
+                    rect: ug_r,
+                    action: HitAction::Ungroup(group.id.clone()),
+                });
+            }
+
+            let gm_r = RectF::new(WIN_W - 86.0, y + 8.0, WIN_W - 60.0, y + 30.0);
+            if all_muted {
+                r.fill_round(gm_r, RAD_CTRL, red_soft);
+            }
+            icon_speaker(
+                r,
+                (gm_r.l + gm_r.r) * 0.5,
+                (gm_r.t + gm_r.b) * 0.5,
+                all_muted,
+                if all_muted { red } else { ink_sec },
+            );
+            if can_hit {
+                self.hit_zones.push(HitZone {
+                    rect: gm_r,
+                    action: HitAction::GroupMute(group.id.clone()),
+                });
+            }
+
+            let vol_lbl = if all_muted {
+                "Mute".to_string()
+            } else {
+                format!("{}%", (avg_vol * 100.0).round() as u8)
+            };
+            r.text(
+                &vol_lbl,
+                RectF::new(WIN_W - 58.0, y + 8.0, WIN_W - PAD_X, y + 30.0),
+                &r.fmt_mono_right,
+                if all_muted { red } else { ink },
+            );
+
+            let s_r = RectF::new(50.0, y + 38.0, WIN_W - PAD_X, y + 62.0);
+            draw_fader(r, s_r, avg_vol, max_p, all_muted, amber, ink, well, tick, red, green, amber, true);
+            if y + 36.0 >= list_top - 8.0 && y + 62.0 <= bot + 8.0 {
+                self.hit_zones.push(HitZone {
+                    rect: s_r,
+                    action: HitAction::GroupSlider(group.id.clone()),
+                });
+            }
+
+            if row_idx < total_rows {
+                r.hline(50.0, WIN_W - PAD_X, y + row_h, line, 1.0);
+            }
+        }
+
+        // Render ungrouped apps with drag-to-group handle and clickable category label
+        for app in &ungrouped_apps {
+            let y = list_top + row_idx as f32 * row_h - self.scroll_mixer;
+            row_idx += 1;
             if y + row_h < list_top || y > bot {
                 continue;
             }
             let is_bound = cfg.wheel_target.is_app(&app.exe_name);
             let is_sys = app.key == "__system__";
+            let row_rect = RectF::new(PAD_X - 4.0, y + 2.0, WIN_W - PAD_X + 4.0, y + row_h - 2.0);
+            let is_drop_target = !is_sys
+                && dragging_row_key
+                    .as_deref()
+                    .map(|k| k != app.key)
+                    .unwrap_or(false)
+                && row_rect.contains(self.hover_x, self.hover_y);
+            if is_drop_target {
+                r.fill_round(row_rect, RAD_CTRL, amber_soft);
+                r.stroke_round(row_rect, RAD_CTRL, amber, 1.2);
+            }
+            if !is_sys {
+                self.drop_targets.push((row_rect, format!("app:{}", app.key)));
+            }
 
-            // Native icon (or clean vector bell for System Sounds — no boxed letter tile!)
-            let icon_cx = PAD_X + 12.0;
+            let can_hit = y + 8.0 >= list_top - 8.0 && y + 32.0 <= bot + 8.0;
+
+            // Drag handle (⋮⋮) on left for non-system apps
+            if !is_sys {
+                let grip_r = RectF::new(4.0, y + 12.0, 20.0, y + 38.0);
+                icon_grip(r, 12.0, y + 25.0, if grip_r.contains(self.hover_x, self.hover_y) { ink } else { ink_dim });
+                if can_hit {
+                    self.hit_zones.push(HitZone {
+                        rect: grip_r,
+                        action: HitAction::AppDragHandle(app.key.clone()),
+                    });
+                }
+            }
+
+            // Native icon (or clean vector bell for System Sounds)
+            let icon_cx = 32.0;
             let icon_cy = y + 25.0;
             if app.icon_raw != 0 {
                 if icon_cy - 8.0 >= list_top && icon_cy + 8.0 <= bot {
@@ -1745,26 +2502,42 @@ impl AppController {
                 icon_system_bell(r, icon_cx, icon_cy, ink_sec);
             }
 
-            // Friendly name + quiet plain-text tag if focused (no bordered pill or green dot)
             let title_x = 50.0;
             let name_max_r = if is_sys { WIN_W - 104.0 } else { WIN_W - 156.0 };
             r.text(
                 &app.display_name,
-                RectF::new(title_x, y + 8.0, name_max_r, y + 28.0),
+                RectF::new(title_x, y + 7.0, name_max_r, y + 26.0),
                 &r.fmt_body_bold,
                 ink,
             );
-            if app.is_foreground {
+            if is_drop_target {
+                r.text("Drop to link sliders", RectF::new(title_x, y + 22.0, name_max_r, y + 36.0), &r.fmt_mono, amber);
+            } else if !is_sys {
+                let cat = detect_category(&app.exe_name, &app.exe_path, &cfg.categories);
+                let meta = if app.is_foreground {
+                    format!("{} · Active", cat.label())
+                } else {
+                    cat.label().to_string()
+                };
+                let mw = (meta.len() as f32 * 6.4 + 6.0).min(name_max_r - title_x);
+                let mr = RectF::new(title_x, y + 22.0, title_x + mw, y + 36.0);
                 r.text(
-                    "Active window",
-                    RectF::new(title_x, y + 23.0, name_max_r, y + 36.0),
+                    &meta,
+                    mr,
                     &r.fmt_mono,
-                    amber,
+                    if app.is_foreground { amber } else { ink_dim },
                 );
+                if can_hit {
+                    self.hit_zones.push(HitZone {
+                        rect: mr,
+                        action: HitAction::CycleAppCategory {
+                            exe: app.exe_name.clone(),
+                            path: app.exe_path.clone(),
+                        },
+                    });
+                }
             }
 
-            // Action icons: Save to mode (+), Wheel bind (dial), Mute (speaker) + right-aligned %
-            let can_hit = y + 8.0 >= list_top - 8.0 && y + 32.0 <= bot + 8.0;
             if !is_sys {
                 let add_r = RectF::new(WIN_W - 144.0, y + 8.0, WIN_W - 120.0, y + 30.0);
                 if add_r.contains(self.hover_x, self.hover_y) {
@@ -1838,7 +2611,6 @@ impl AppController {
                 if app.muted { red } else { ink },
             );
 
-            // Tactile fader + live segmented VU peak meter
             let s_r = RectF::new(50.0, y + 38.0, WIN_W - PAD_X, y + 62.0);
             let fader_accent = if is_bound || app.is_foreground { amber } else { cap_soft };
             draw_fader(
@@ -1863,8 +2635,7 @@ impl AppController {
                 });
             }
 
-            // Hairline separator between rows
-            if i + 1 < snap.apps.len() {
+            if row_idx < total_rows {
                 r.hline(50.0, WIN_W - PAD_X, y + row_h, line, 1.0);
             }
         }
@@ -2243,7 +3014,7 @@ impl AppController {
         r.fill_round(exe_r, RAD_CTRL, well);
         r.stroke_round(exe_r, RAD_CTRL, if exe_focused { &mc } else { line }, 1.0);
         let exe_txt = if ed.custom_exe_input.is_empty() && !exe_focused {
-            "game.exe".to_string()
+            "app.exe or site:youtube".to_string()
         } else if exe_focused {
             format!("{}|", ed.custom_exe_input)
         } else {
@@ -2268,37 +3039,79 @@ impl AppController {
             action: HitAction::EditorAddCustomExe,
         });
 
-        // Running apps not yet in rules
-        let mut qx = PAD_X;
-        let qy = add_y + 32.0;
-        let mut shown = 0;
-        for app in &snap.apps {
-            if app.key == "__system__" || shown >= 3 {
-                continue;
-            }
-            if ed.rules.iter().any(|ru| ru.target.eq_ignore_ascii_case(&app.exe_name)) {
-                continue;
-            }
-            let w = (app.display_name.len() as f32 * 6.4 + 22.0).clamp(64.0, 128.0);
-            if qx + w > WIN_W - PAD_X {
+        // Smart Category + Site quick-add chips
+        let cat_y = add_y + 32.0;
+        let quick_cats = [
+            (TARGET_GAME_COMP, "@comp"),
+            (TARGET_GAME_STORY, "@story"),
+            (TARGET_MUSIC, "@music"),
+            (TARGET_SOCIAL, "@social"),
+            (TARGET_BROWSER, "@browser"),
+            ("site:youtube", "YouTube"),
+        ];
+        let mut cx = PAD_X;
+        for (target, short_lbl) in quick_cats {
+            let cw = (short_lbl.len() as f32 * 6.5 + 14.0).max(46.0);
+            if cx + cw > WIN_W - PAD_X {
                 break;
             }
-            let qr = RectF::new(qx, qy, qx + w, qy + 22.0);
+            let qr = RectF::new(cx, cat_y, cx + cw, cat_y + 22.0);
             r.stroke_round(qr, RAD_CTRL, line, 1.0);
-            r.text(&format!("+ {}", app.display_name), qr, &r.fmt_small_center, ink_sec);
+            r.text(short_lbl, qr, &r.fmt_mono_center, ink_sec);
             self.hit_zones.push(HitZone {
                 rect: qr,
                 action: HitAction::EditorAddRulePreset {
-                    target: app.exe_name.clone(),
-                    label: app.display_name.clone(),
+                    target: target.to_string(),
+                    label: short_lbl.to_string(),
                 },
             });
-            qx += w + 6.0;
-            shown += 1;
+            cx += cw + 5.0;
+        }
+
+        // Auto-trigger quick toggles (click to attach/detach; click trigger pill to flip Running/Focus)
+        let tr_y = cat_y + 28.0;
+        r.text("Trigger:", RectF::new(PAD_X, tr_y, PAD_X + 52.0, tr_y + 22.0), &r.fmt_mono, ink_sec);
+        let mut tx = PAD_X + 56.0;
+        for (t_tag, lbl) in [
+            (TARGET_GAME_COMP, "Comp"),
+            (TARGET_GAME_STORY, "Story"),
+            (TARGET_MUSIC, "Music"),
+            (TARGET_SOCIAL, "Social"),
+        ] {
+            let active_idx = ed
+                .triggers
+                .iter()
+                .position(|t| t.target.eq_ignore_ascii_case(t_tag));
+            let label = match active_idx {
+                Some(i) => format!("{}: {}", lbl, if ed.triggers[i].on == crate::config::TriggerOn::Running { "Run" } else { "Foc" }),
+                None => lbl.to_string(),
+            };
+            let tw = (label.len() as f32 * 6.4 + 14.0).max(48.0);
+            if tx + tw > WIN_W - PAD_X {
+                break;
+            }
+            let tr_r = RectF::new(tx, tr_y, tx + tw, tr_y + 22.0);
+            if active_idx.is_some() {
+                r.fill_round(tr_r, RAD_CTRL, &mc_soft);
+                r.stroke_round(tr_r, RAD_CTRL, &mc, 1.0);
+            } else {
+                r.stroke_round(tr_r, RAD_CTRL, line, 1.0);
+            }
+            r.text(&label, tr_r, &r.fmt_mono_center, if active_idx.is_some() { ink } else { ink_sec });
+            self.hit_zones.push(HitZone {
+                rect: tr_r,
+                action: match active_idx {
+                    Some(i) => HitAction::EditorCycleTriggerMode(i),
+                    None => HitAction::EditorToggleTrigger(t_tag.to_string()),
+                },
+            });
+            tx += tw + 5.0;
         }
 
         // Scrollable hairline-separated rule faders
-        let rules_top = if shown > 0 { qy + 30.0 } else { add_y + 34.0 };
+        let _ = snap;
+        let _ = SITE_PREFIX;
+        let rules_top = tr_y + 30.0;
         let row_h = 54.0;
         let max_scroll = (ed.rules.len() as f32 * row_h - (bot - rules_top)).max(0.0);
         let scroll_y = ed.scroll_y.clamp(0.0, max_scroll);
@@ -2406,7 +3219,7 @@ impl AppController {
     ) {
         let r = &self.renderer;
         let hk_rows_count = 6 + cfg.modes.len();
-        let total_h = 136.0 + (34.0 + hk_rows_count as f32 * 30.0) + 126.0;
+        let total_h = 136.0 + (34.0 + hk_rows_count as f32 * 30.0) + 158.0;
         let max_scroll = (total_h - (bot - top)).max(0.0);
         self.scroll_bindings = self.scroll_bindings.clamp(0.0, max_scroll);
         let sy = self.scroll_bindings;
@@ -2521,6 +3334,14 @@ impl AppController {
         r.text("Preferences", RectF::new(PAD_X, y, 200.0, y + 22.0), &r.fmt_body_bold, ink);
         y += 28.0;
 
+        r.text("Auto-trigger modes on launch/focus", RectF::new(PAD_X, y, 290.0, y + 26.0), &r.fmt_small, ink_sec);
+        draw_switch(r, RectF::new(WIN_W - PAD_X - 36.0, y + 4.0, WIN_W - PAD_X, y + 22.0), cfg.auto_trigger, amber, well, line, ink);
+        self.hit_zones.push(HitZone {
+            rect: RectF::new(PAD_X, y, WIN_W - PAD_X, y + 26.0),
+            action: HitAction::ToggleAutoTrigger,
+        });
+        y += 32.0;
+
         r.text("On-screen volume toast (OSD)", RectF::new(PAD_X, y, 290.0, y + 26.0), &r.fmt_small, ink_sec);
         draw_switch(r, RectF::new(WIN_W - PAD_X - 36.0, y + 4.0, WIN_W - PAD_X, y + 22.0), cfg.show_osd, amber, well, line, ink);
         self.hit_zones.push(HitZone {
@@ -2590,6 +3411,7 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_AUDIO_UPDATED => {
+            ctrl.on_audio_tick();
             if ctrl.visible {
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -2629,6 +3451,15 @@ unsafe extern "system" fn main_wnd_proc(
                                 a.send(AudioCommand::ToggleMasterMute);
                             }
                         }
+                        CMD_TOGGLE_AUTO_TRIGGER => {
+                            if let Ok(mut c) = ctrl.config.lock() {
+                                c.auto_trigger = !c.auto_trigger;
+                                let _ = c.save();
+                            }
+                            ctrl.auto_active_mode_id = None;
+                            ctrl.auto_pending_mode_id = None;
+                            ctrl.auto_manual_hold_id = None;
+                        }
                         CMD_TOGGLE_STARTUP => {
                             let next = {
                                 let Ok(mut c) = ctrl.config.lock() else {
@@ -2663,9 +3494,29 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if !matches!(ctrl.dragging, DragTarget::None) {
-                ctrl.dragging = DragTarget::None;
-                let _ = ReleaseCapture();
+            let ended_drag = ctrl.dragging.clone();
+            ctrl.dragging = DragTarget::None;
+            match ended_drag {
+                DragTarget::AppRow { key } => {
+                    let drop_target = ctrl
+                        .drop_targets
+                        .iter()
+                        .find(|(rect, _)| rect.contains(ctrl.hover_x, ctrl.hover_y))
+                        .map(|(_, id)| id.clone());
+                    if let Some(target) = drop_target {
+                        ctrl.link_apps(&key, &target);
+                    }
+                    let _ = ReleaseCapture();
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                DragTarget::AppSlider { .. } => {
+                    ctrl.flush_drag_history();
+                    let _ = ReleaseCapture();
+                }
+                DragTarget::None => {}
+                _ => {
+                    let _ = ReleaseCapture();
+                }
             }
             LRESULT(0)
         }
@@ -2720,6 +3571,7 @@ unsafe extern "system" fn main_wnd_proc(
             let delta = ((wparam.0 >> 16) as u16) as i16;
             let step = if delta > 0 { -28.0 } else { 28.0 };
             match ctrl.tab {
+                Tab::Auto => ctrl.scroll_auto = (ctrl.scroll_auto + step).max(0.0),
                 Tab::Mixer => ctrl.scroll_mixer = (ctrl.scroll_mixer + step).max(0.0),
                 Tab::Modes => {
                     if let Some(ed) = &mut ctrl.editor {
@@ -2753,7 +3605,10 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Some(ed) = &mut ctrl.editor {
                     let raw = ed.custom_exe_input.trim().to_string();
                     if !raw.is_empty() {
-                        let target = if raw.starts_with('@') || raw.to_ascii_lowercase().ends_with(".exe") {
+                        let target = if raw.starts_with('@')
+                            || raw.to_ascii_lowercase().starts_with(SITE_PREFIX)
+                            || raw.to_ascii_lowercase().ends_with(".exe")
+                        {
                             raw.clone()
                         } else {
                             format!("{raw}.exe")

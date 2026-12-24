@@ -20,6 +20,7 @@ pub const CMD_MUTE_MASTER: u32 = 1002;
 pub const CMD_OPEN_CONFIG: u32 = 1003;
 pub const CMD_TOGGLE_STARTUP: u32 = 1004;
 pub const CMD_QUIT: u32 = 1005;
+pub const CMD_TOGGLE_AUTO_TRIGGER: u32 = 1006;
 pub const CMD_MODE_BASE: u32 = 2000;
 
 pub struct TrayIcon {
@@ -102,6 +103,12 @@ impl TrayIcon {
                 MF_STRING | if master_muted { MF_CHECKED } else { MF_UNCHECKED },
                 CMD_MUTE_MASTER as usize,
                 w!("Mute Master Output"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | if cfg.auto_trigger { MF_CHECKED } else { MF_UNCHECKED },
+                CMD_TOGGLE_AUTO_TRIGGER as usize,
+                w!("Auto-trigger modes"),
             );
             let _ = AppendMenuW(
                 menu,

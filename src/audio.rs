@@ -1,12 +1,13 @@
 use crate::config::{pretty_exe_name, VolumeMode};
-use std::collections::HashMap;
+use crate::smart::{is_browser, resolve_mode_rule};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, MAX_PATH, S_OK};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, MAX_PATH, S_OK};
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
     eMultimedia, eRender, AudioSessionStateActive, AudioSessionStateExpired,
@@ -23,7 +24,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetForegroundWindow, GetWindowThreadProcessId, HICON,
+    DestroyIcon, EnumWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible, HICON,
 };
 
 /// Snapshot of a grouped per-app audio session (multiple tabs/subprocesses merged by exe).
@@ -32,8 +34,8 @@ pub struct AppAudioInfo {
     pub key: String, // lowercase exe name (or "__system__" for System Sounds)
     pub exe_name: String,
     pub display_name: String,
-    #[allow(dead_code)]
     pub exe_path: String,
+    pub window_titles: Vec<String>,
     pub volume: f32, // 0.0..=1.0
     pub muted: bool,
     pub peak: f32, // 0.0..=1.0 live meter
@@ -79,9 +81,19 @@ pub enum AudioCommand {
     ToggleAppMute { key: String },
     #[allow(dead_code)]
     SetAppMute { key: String, muted: bool },
+    SetGroupVolume { keys: Vec<String>, volume: f32 },
+    ToggleGroupMute { keys: Vec<String> },
     AdjustForegroundVolume { delta: f32 },
     ToggleForegroundMute,
-    ApplyMode { mode: VolumeMode },
+    ApplyMode {
+        mode: VolumeMode,
+        categories: BTreeMap<String, String>,
+        quiet: bool,
+    },
+    ApplyMix {
+        targets: Vec<(String, u8, bool)>,
+        label: String,
+    },
     SetFastPolling(bool),
     ForceRefresh,
     Shutdown,
@@ -331,6 +343,7 @@ impl ComAudio {
                             exe_name,
                             display_name,
                             exe_path,
+                            window_titles: Vec::new(),
                             volume: vol,
                             muted,
                             peak,
@@ -346,6 +359,13 @@ impl ComAudio {
         }
 
         let mut list: Vec<ManagedGroup> = by_key.into_values().collect();
+        // Attach visible window titles for browser sessions so `site:<kw>` rules can match.
+        let browser_titles = collect_browser_titles(&list);
+        for g in &mut list {
+            if let Some(titles) = browser_titles.get(&g.info.key) {
+                g.info.window_titles = titles.clone();
+            }
+        }
         // Keep System Sounds at the end, sort foreground + active audio apps cleanly near top.
         list.sort_by(|a, b| {
             let a_sys = a.info.key == "__system__";
@@ -612,8 +632,45 @@ fn audio_worker(
                         }
                         dirty = true;
                     }
-                    AudioCommand::ApplyMode { mode } => {
-                        if mode.set_master {
+                    AudioCommand::SetGroupVolume { keys, volume } => {
+                        let clamped = volume.clamp(0.0, 1.0);
+                        for k in &keys {
+                            if let Some(g) = cached_groups.iter().find(|g| &g.info.key == k) {
+                                for c in &g.controls {
+                                    let _ = c.SetMasterVolume(clamped, std::ptr::null());
+                                    if clamped > 0.0
+                                        && c.GetMute().map(|b| b.as_bool()).unwrap_or(false)
+                                    {
+                                        let _ = c.SetMute(false, std::ptr::null());
+                                    }
+                                }
+                            }
+                        }
+                        dirty = true;
+                    }
+                    AudioCommand::ToggleGroupMute { keys } => {
+                        let any_unmuted = keys.iter().any(|k| {
+                            cached_groups
+                                .iter()
+                                .find(|g| &g.info.key == k)
+                                .map(|g| !g.info.muted)
+                                .unwrap_or(false)
+                        });
+                        for k in &keys {
+                            if let Some(g) = cached_groups.iter().find(|g| &g.info.key == k) {
+                                for c in &g.controls {
+                                    let _ = c.SetMute(any_unmuted, std::ptr::null());
+                                }
+                            }
+                        }
+                        dirty = true;
+                    }
+                    AudioCommand::ApplyMode {
+                        mode,
+                        categories,
+                        quiet,
+                    } => {
+                        if mode.set_master && !quiet {
                             if let Some(ep) = &com.endpoint_vol {
                                 let _ = ep.SetMasterVolumeLevelScalar(
                                     (mode.master_volume as f32 / 100.0).clamp(0.0, 1.0),
@@ -628,7 +685,14 @@ fn audio_worker(
                                 continue;
                             }
                             let is_active = !cached_fg.is_empty() && g.info.key == cached_fg;
-                            if let Some(rule) = mode.resolve_rule(&g.info.exe_name, is_active) {
+                            if let Some(rule) = resolve_mode_rule(
+                                &mode,
+                                &g.info.exe_name,
+                                &g.info.exe_path,
+                                is_active,
+                                &g.info.window_titles,
+                                &categories,
+                            ) {
                                 let vol = (rule.volume as f32 / 100.0).clamp(0.0, 1.0);
                                 for c in &g.controls {
                                     let _ = c.SetMasterVolume(vol, std::ptr::null());
@@ -637,13 +701,36 @@ fn audio_worker(
                                 applied_count += 1;
                             }
                         }
-                        let col = crate::config::parse_hex_color(&mode.color);
+                        if !quiet {
+                            let col = crate::config::parse_hex_color(&mode.color);
+                            on_feedback(AudioFeedback {
+                                title: format!("Mode: {}", mode.name),
+                                subtitle: format!("Updated {} app(s)", applied_count),
+                                volume: 100,
+                                muted: false,
+                                color: Some(col),
+                            });
+                        }
+                        dirty = true;
+                    }
+                    AudioCommand::ApplyMix { targets, label } => {
+                        let mut applied_count = 0usize;
+                        for (key, vol_pct, mute) in targets {
+                            if let Some(g) = cached_groups.iter().find(|g| g.info.key == key) {
+                                let vol = (vol_pct as f32 / 100.0).clamp(0.0, 1.0);
+                                for c in &g.controls {
+                                    let _ = c.SetMasterVolume(vol, std::ptr::null());
+                                    let _ = c.SetMute(mute, std::ptr::null());
+                                }
+                                applied_count += 1;
+                            }
+                        }
                         on_feedback(AudioFeedback {
-                            title: format!("Mode: {}", mode.name),
+                            title: label,
                             subtitle: format!("Updated {} app(s)", applied_count),
                             volume: 100,
                             muted: false,
-                            color: Some(col),
+                            color: Some((0xF0, 0xA8, 0x30)),
                         });
                         dirty = true;
                     }
@@ -659,9 +746,11 @@ fn audio_worker(
                 last_device_check = Instant::now();
             }
 
-            let needs_update = dirty
-                || fast_polling
-                || last_full_refresh.elapsed() >= Duration::from_millis(750);
+        // 1. Update foreground + enumerate sessions; notify UI periodically even when hidden
+        // so auto-trigger and new-session enforcement stay responsive.
+        let needs_update = dirty
+            || fast_polling
+            || last_full_refresh.elapsed() >= Duration::from_millis(750);
 
             if needs_update {
                 cached_fg = foreground_exe_name().to_ascii_lowercase();
@@ -699,7 +788,7 @@ fn audio_worker(
                 }
                 last_full_refresh = Instant::now();
 
-                if ui_hwnd != 0 && (fast_polling || dirty) {
+                if ui_hwnd != 0 && needs_update {
                     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
                     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
                     let _ = PostMessageW(
@@ -781,6 +870,61 @@ pub fn resolve_friendly_name(exe: &str, raw_session_name: &str) -> String {
         return raw_session_name.to_string();
     }
     pretty_exe_name(exe)
+}
+
+struct TitleCollectCtx {
+    pid_to_key: HashMap<u32, String>,
+    fg_hwnd: isize,
+    results: HashMap<String, Vec<String>>,
+}
+
+unsafe extern "system" fn enum_browser_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let ctx = &mut *(lparam.0 as *mut TitleCollectCtx);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if let Some(key) = ctx.pid_to_key.get(&pid) {
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if !title.trim().is_empty() {
+                let entry = ctx.results.entry(key.clone()).or_default();
+                if hwnd.0 as isize == ctx.fg_hwnd {
+                    entry.insert(0, title);
+                } else {
+                    entry.push(title);
+                }
+            }
+        }
+    }
+    BOOL(1)
+}
+
+unsafe fn collect_browser_titles(groups: &[ManagedGroup]) -> HashMap<String, Vec<String>> {
+    let mut pid_to_key = HashMap::new();
+    for g in groups {
+        if is_browser(&g.info.exe_name) {
+            for &pid in &g.info.pids {
+                pid_to_key.insert(pid, g.info.key.clone());
+            }
+        }
+    }
+    if pid_to_key.is_empty() {
+        return HashMap::new();
+    }
+    let mut ctx = TitleCollectCtx {
+        pid_to_key,
+        fg_hwnd: GetForegroundWindow().0 as isize,
+        results: HashMap::new(),
+    };
+    let _ = EnumWindows(
+        Some(enum_browser_windows_cb),
+        LPARAM(&mut ctx as *mut _ as isize),
+    );
+    ctx.results
 }
 
 unsafe fn pwstr_to_string(p: PWSTR) -> String {

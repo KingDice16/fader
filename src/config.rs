@@ -1,11 +1,70 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
 /// Special rule target matching whichever app/game currently owns the foreground window.
 pub const TARGET_ACTIVE: &str = "@active";
-/// Special rule target matching any running audio app not matched by an explicit rule or `@active`.
+/// Special rule target matching any running audio app not matched by a more specific rule.
 pub const TARGET_OTHERS: &str = "@others";
+pub const TARGET_GAME_COMP: &str = "@game_comp";
+pub const TARGET_GAME_STORY: &str = "@game_story";
+pub const TARGET_MUSIC: &str = "@music";
+pub const TARGET_SOCIAL: &str = "@social";
+pub const TARGET_BROWSER: &str = "@browser";
+pub const SITE_PREFIX: &str = "site:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerOn {
+    Running,
+    Focus,
+}
+
+impl TriggerOn {
+    pub fn toggle(self) -> Self {
+        match self {
+            TriggerOn::Running => TriggerOn::Focus,
+            TriggerOn::Focus => TriggerOn::Running,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeTrigger {
+    pub target: String,
+    #[serde(default = "default_trigger_on")]
+    pub on: TriggerOn,
+}
+
+fn default_trigger_on() -> TriggerOn {
+    TriggerOn::Running
+}
+
+impl ModeTrigger {
+    pub fn new(target: impl Into<String>, on: TriggerOn) -> Self {
+        Self {
+            target: target.into(),
+            on,
+        }
+    }
+}
+
+/// Linked volume slider group (created via drag-and-drop in the Mixer).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeGroup {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<String>, // lowercase exe keys
+}
+
+/// Learned EMA volume sample for Auto-Mix (`context::exe_lower`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageEntry {
+    pub avg_volume: f32,
+    pub muted_ratio: f32,
+    pub samples: u32,
+}
 
 /// Studio enamel accent palette choices offered in the custom mode creator.
 pub const MODE_COLORS: &[&str] = &[
@@ -185,11 +244,18 @@ impl ModeRule {
     }
 
     pub fn display_label(&self) -> String {
-        if self.target.eq_ignore_ascii_case(TARGET_ACTIVE) {
-            return "Focused App (@active)".to_string();
+        if let Some(kw) = self.site_keyword() {
+            return format!("Site: {}", pretty_exe_name(kw));
         }
-        if self.target.eq_ignore_ascii_case(TARGET_OTHERS) {
-            return "All Other Apps (@others)".to_string();
+        match self.target.to_ascii_lowercase().as_str() {
+            TARGET_ACTIVE => return "Focused App (@active)".to_string(),
+            TARGET_OTHERS => return "All Other Apps (@others)".to_string(),
+            TARGET_GAME_COMP => return "Competitive Games (@game_comp)".to_string(),
+            TARGET_GAME_STORY => return "Story Games (@game_story)".to_string(),
+            TARGET_MUSIC => return "Music Apps (@music)".to_string(),
+            TARGET_SOCIAL => return "Social Apps (@social)".to_string(),
+            TARGET_BROWSER => return "Browsers (@browser)".to_string(),
+            _ => {}
         }
         if !self.label.is_empty() {
             return self.label.clone();
@@ -197,9 +263,17 @@ impl ModeRule {
         pretty_exe_name(&self.target)
     }
 
+    pub fn site_keyword(&self) -> Option<&str> {
+        let t = self.target.trim();
+        if t.len() >= SITE_PREFIX.len() && t[..SITE_PREFIX.len()].eq_ignore_ascii_case(SITE_PREFIX) {
+            Some(t[SITE_PREFIX.len()..].trim())
+        } else {
+            None
+        }
+    }
+
     pub fn is_special(&self) -> bool {
-        self.target.eq_ignore_ascii_case(TARGET_ACTIVE)
-            || self.target.eq_ignore_ascii_case(TARGET_OTHERS)
+        self.target.starts_with('@') || self.site_keyword().is_some()
     }
 }
 
@@ -218,6 +292,8 @@ pub struct VolumeMode {
     #[serde(default)]
     pub hotkey: Option<Hotkey>,
     #[serde(default)]
+    pub triggers: Vec<ModeTrigger>,
+    #[serde(default)]
     pub rules: Vec<ModeRule>,
 }
 
@@ -232,6 +308,7 @@ fn default_master_vol() -> u8 {
 impl VolumeMode {
     /// Resolves the rule matching a given app executable and whether that app is currently focused.
     /// Priority: explicit exe match > `@active` (when focused) > `@others`.
+    #[cfg(test)]
     pub fn resolve_rule(&self, exe_name: &str, is_active: bool) -> Option<&ModeRule> {
         let exe_lower = exe_name.to_ascii_lowercase();
         if let Some(exact) = self.rules.iter().find(|r| {
@@ -300,7 +377,12 @@ pub struct Config {
     pub intercept_media_volume: bool,
     pub show_osd: bool,
     pub launch_at_startup: bool,
+    pub auto_trigger: bool,
+    pub auto_apply_on_open: bool,
     pub hotkeys: GlobalHotkeys,
+    pub categories: BTreeMap<String, String>,
+    pub groups: Vec<VolumeGroup>,
+    pub history: BTreeMap<String, UsageEntry>,
     pub modes: Vec<VolumeMode>,
 }
 
@@ -314,7 +396,12 @@ impl Default for Config {
             intercept_media_volume: true,
             show_osd: true,
             launch_at_startup: false,
+            auto_trigger: true,
+            auto_apply_on_open: false,
             hotkeys: GlobalHotkeys::default(),
+            categories: BTreeMap::new(),
+            groups: Vec::new(),
+            history: BTreeMap::new(),
             modes: default_modes(),
         }
     }
@@ -330,11 +417,12 @@ pub fn default_modes() -> Vec<VolumeMode> {
             master_volume: 100,
             master_mute: false,
             hotkey: Some(Hotkey::new(true, true, false, 0x31)), // Ctrl+Alt+1
+            triggers: vec![],
             rules: vec![
                 ModeRule::new(TARGET_ACTIVE, "Focused App", 100, false),
-                ModeRule::new("Spotify.exe", "Spotify", 65, false),
-                ModeRule::new("Discord.exe", "Discord", 80, false),
-                ModeRule::new("chrome.exe", "Chrome", 60, false),
+                ModeRule::new(TARGET_MUSIC, "Music Apps", 65, false),
+                ModeRule::new(TARGET_SOCIAL, "Social Apps", 80, false),
+                ModeRule::new(TARGET_BROWSER, "Browsers", 60, false),
                 ModeRule::new(TARGET_OTHERS, "All Other Apps", 75, false),
             ],
         },
@@ -346,12 +434,13 @@ pub fn default_modes() -> Vec<VolumeMode> {
             master_volume: 100,
             master_mute: false,
             hotkey: Some(Hotkey::new(true, true, false, 0x32)), // Ctrl+Alt+2
+            triggers: vec![ModeTrigger::new(TARGET_GAME_COMP, TriggerOn::Running)],
             rules: vec![
+                ModeRule::new(TARGET_GAME_COMP, "Competitive Games", 100, false),
                 ModeRule::new(TARGET_ACTIVE, "Focused Game", 100, false),
-                ModeRule::new("Discord.exe", "Discord", 35, false),
-                ModeRule::new("Spotify.exe", "Spotify", 0, true),
-                ModeRule::new("chrome.exe", "Chrome", 15, true),
-                ModeRule::new("msedge.exe", "Edge", 15, true),
+                ModeRule::new(TARGET_SOCIAL, "Social Apps", 35, false),
+                ModeRule::new(TARGET_MUSIC, "Music Apps", 0, true),
+                ModeRule::new(TARGET_BROWSER, "Browsers", 15, true),
                 ModeRule::new(TARGET_OTHERS, "All Other Apps", 20, false),
             ],
         },
@@ -363,11 +452,12 @@ pub fn default_modes() -> Vec<VolumeMode> {
             master_volume: 100,
             master_mute: false,
             hotkey: Some(Hotkey::new(true, true, false, 0x33)), // Ctrl+Alt+3
+            triggers: vec![ModeTrigger::new(TARGET_GAME_STORY, TriggerOn::Running)],
             rules: vec![
-                ModeRule::new(TARGET_ACTIVE, "Focused Game", 85, false),
-                ModeRule::new("Spotify.exe", "Spotify", 90, false),
-                ModeRule::new("Discord.exe", "Discord", 30, false),
-                ModeRule::new("chrome.exe", "Chrome", 20, true),
+                ModeRule::new(TARGET_GAME_STORY, "Story Games", 85, false),
+                ModeRule::new(TARGET_MUSIC, "Music Apps", 90, false),
+                ModeRule::new(TARGET_SOCIAL, "Social Apps", 30, false),
+                ModeRule::new(TARGET_BROWSER, "Browsers", 20, true),
                 ModeRule::new(TARGET_OTHERS, "All Other Apps", 50, false),
             ],
         },
@@ -379,10 +469,12 @@ pub fn default_modes() -> Vec<VolumeMode> {
             master_volume: 100,
             master_mute: false,
             hotkey: Some(Hotkey::new(true, true, false, 0x34)), // Ctrl+Alt+4
+            triggers: vec![],
             rules: vec![
-                ModeRule::new("Spotify.exe", "Spotify", 100, false),
-                ModeRule::new("Discord.exe", "Discord", 45, false),
-                ModeRule::new(TARGET_ACTIVE, "Focused App", 45, false),
+                ModeRule::new(TARGET_MUSIC, "Music Apps", 100, false),
+                ModeRule::new(TARGET_SOCIAL, "Social Apps", 45, false),
+                ModeRule::new(TARGET_BROWSER, "Browsers", 45, false),
+                ModeRule::new(TARGET_ACTIVE, "Focused App", 50, false),
                 ModeRule::new(TARGET_OTHERS, "All Other Apps", 35, false),
             ],
         },
@@ -509,6 +601,7 @@ mod tests {
             master_volume: 100,
             master_mute: false,
             hotkey: None,
+            triggers: vec![],
             rules: vec![
                 ModeRule::new(TARGET_OTHERS, "Others", 20, false),
                 ModeRule::new(TARGET_ACTIVE, "Active", 100, false),

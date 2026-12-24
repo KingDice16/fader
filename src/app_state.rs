@@ -1,5 +1,5 @@
 use crate::audio::AppAudioInfo;
-use crate::config::{Config, Hotkey, ModeRule, VolumeMode, MODE_COLORS};
+use crate::config::{Config, Hotkey, ModeRule, ModeTrigger, TriggerOn, VolumeMode, MODE_COLORS};
 use windows::core::{w, PCWSTR};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
@@ -8,6 +8,7 @@ use windows::Win32::System::Registry::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
+    Auto,
     Mixer,
     Modes,
     Bindings,
@@ -42,6 +43,7 @@ pub struct ModeEditor {
     pub master_volume: u8,
     pub master_mute: bool,
     pub hotkey: Option<Hotkey>,
+    pub triggers: Vec<ModeTrigger>,
     pub rules: Vec<ModeRule>,
     pub custom_exe_input: String,
     pub scroll_y: f32,
@@ -58,6 +60,7 @@ impl ModeEditor {
             master_volume: 100,
             master_mute: false,
             hotkey: None,
+            triggers: Vec::new(),
             rules: vec![
                 ModeRule::new("@active", "Focused App", 100, false),
                 ModeRule::new("@others", "All Other Apps", 50, false),
@@ -77,6 +80,7 @@ impl ModeEditor {
             master_volume: mode.master_volume,
             master_mute: mode.master_mute,
             hotkey: mode.hotkey.clone(),
+            triggers: mode.triggers.clone(),
             rules: mode.rules.clone(),
             custom_exe_input: String::new(),
             scroll_y: 0.0,
@@ -131,6 +135,18 @@ impl ModeEditor {
         self.rules.push(ModeRule::new(t, label, vol, mute));
     }
 
+    pub fn toggle_trigger(&mut self, target: &str) {
+        if let Some(pos) = self
+            .triggers
+            .iter()
+            .position(|t| t.target.eq_ignore_ascii_case(target))
+        {
+            self.triggers.remove(pos);
+        } else {
+            self.triggers.push(ModeTrigger::new(target, TriggerOn::Running));
+        }
+    }
+
     pub fn into_mode(self, cfg: &Config) -> VolumeMode {
         let name = if self.name.trim().is_empty() {
             "Custom Mode".to_string()
@@ -150,6 +166,7 @@ impl ModeEditor {
             master_volume: self.master_volume.min(100),
             master_mute: self.master_mute,
             hotkey: self.hotkey,
+            triggers: self.triggers,
             rules: self.rules,
         }
     }
@@ -195,7 +212,17 @@ pub enum HitAction {
     MasterSlider,
     AppMute(String),
     AppSlider(String),
+    AppDragHandle(String),
+    CycleAppCategory { exe: String, path: String },
+    GroupMute(String),
+    GroupSlider(String),
+    Ungroup(String),
     QuickAddToMode { exe: String, label: String, vol: u8, mute: bool },
+    // Auto tab actions
+    ApplyAutoMix,
+    ToggleAutoApplyOnOpen,
+    ResetHistory,
+    ToggleAutoTrigger,
     // Mode Editor actions
     EditorCancel,
     EditorSave,
@@ -209,6 +236,8 @@ pub enum HitAction {
     EditorCaptureCurrent,
     EditorAddRulePreset { target: String, label: String },
     EditorAddCustomExe,
+    EditorToggleTrigger(String),
+    EditorCycleTriggerMode(usize),
     EditorRuleSlider(usize),
     EditorRuleMute(usize),
     EditorRuleDelete(usize),
@@ -234,6 +263,8 @@ pub enum DragTarget {
     None,
     MasterSlider(RectF),
     AppSlider { key: String, rect: RectF },
+    GroupSlider { members: Vec<String>, rect: RectF },
+    AppRow { key: String },
     EditorMasterSlider(RectF),
     EditorRuleSlider { index: usize, rect: RectF },
 }
