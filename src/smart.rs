@@ -306,6 +306,7 @@ pub fn pick_auto_trigger<'a>(
     running_apps: &[(String, String, String)], // (exe_name, exe_path, display_name)
     fg_exe_lower: &str,
     overrides: &BTreeMap<String, String>,
+    prefer_focus: bool,
 ) -> Option<(&'a VolumeMode, String)> {
     let mut best: Option<(u8, &'a VolumeMode, String)> = None;
 
@@ -330,19 +331,19 @@ pub fn pick_auto_trigger<'a>(
                 if !matched {
                     continue;
                 }
-                // Priority: exact exe (4) > competitive game (3) > story game (2) > focus (1) > other (0)
                 let cat = detect_category(exe, path, overrides);
-                let rank = if !t_lower.starts_with('@') {
+                let mut rank: u8 = if !t_lower.starts_with('@') {
                     4
                 } else if cat == AppCategory::GameComp {
                     3
                 } else if cat == AppCategory::GameStory {
                     2
-                } else if tr.on == TriggerOn::Focus {
-                    1
                 } else {
                     0
                 };
+                if tr.on == TriggerOn::Focus {
+                    rank = if prefer_focus { rank.saturating_add(5) } else { rank.max(1) };
+                }
                 if best.as_ref().map(|(b_rank, _, _)| rank > *b_rank).unwrap_or(true) {
                     best = Some((rank, mode, display.clone()));
                 }
@@ -351,6 +352,12 @@ pub fn pick_auto_trigger<'a>(
     }
 
     best.map(|(_, m, lbl)| (m, lbl))
+}
+
+/// Cubic ease-out interpolation curve (`0.0..=1.0`) for smooth 250ms volume fades.
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - x).powi(3)
 }
 
 /// Computes the active context string for Auto-Mix history learning based on highest-priority open app.
@@ -525,9 +532,18 @@ mod tests {
             ("Spotify.exe".into(), "".into(), "Spotify".into()),
             ("cs2.exe".into(), "".into(), "Counter-Strike 2".into()),
         ];
-        let (picked, lbl) = pick_auto_trigger(&modes, &apps, "cs2.exe", &BTreeMap::new()).unwrap();
+        let (picked, lbl) = pick_auto_trigger(&modes, &apps, "cs2.exe", &BTreeMap::new(), false).unwrap();
         assert_eq!(picked.id, "comp");
         assert_eq!(lbl, "Counter-Strike 2");
+    }
+
+    #[test]
+    fn ease_out_cubic_bounds_and_curve() {
+        assert_eq!(ease_out_cubic(-1.0), 0.0);
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert_eq!(ease_out_cubic(2.0), 1.0);
+        assert!(ease_out_cubic(0.5) > 0.8);
     }
 
     #[test]

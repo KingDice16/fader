@@ -234,6 +234,12 @@ pub enum HitAction {
     ToggleAutoApplyOnOpen,
     ResetHistory,
     ToggleAutoTrigger,
+    SetAutoDebounce(u8),
+    ToggleAutoReturn,
+    CycleAutoFallback,
+    ToggleAutoPreferFocus,
+    ToggleSmoothFade,
+    CycleOutputDevice,
     // Mode Editor actions
     EditorTab(EditorTab),
     EditorCancel,

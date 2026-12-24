@@ -14,6 +14,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Overflow/scrollable mode bank strip for >5 custom modes.
 - GitHub Actions workflow to build & attach Windows release `.exe` automatically on `v*` tags.
 
+## [0.4.0] - 2026-12-25
+
+### Added
+- **Opt-in Auto-Trigger & Dedicated Settings:** Auto-Trigger now defaults to **OFF** (`auto_trigger = false`). Added an explicit **Auto** toggle pill right in the mode bank strip and a dedicated **Auto-trigger settings** section under **Keys**: enable toggle, wait delay (`1s`/`2s`/`3s`/`5s`), restore previous mode on close, fallback mode picker, and priority (`Running > Focus` vs `Focus > Running`).
+- **Smooth 250ms Volume Ramping:** Mode and Auto-Mix transitions fade smoothly with a cubic ease-out curve (~60 Hz inside `audio_worker`) instead of snapping instantly. Manual slider drags immediately cancel any running fade on that app. Toggleable via **Smooth 250ms volume fade** in **Keys**.
+- **Output Device Switcher & `eCommunications` Support:** Enumerates all active audio outputs via `IPropertyStore` and lets you cycle default Speakers/Headphones across `eConsole`, `eMultimedia`, and `eCommunications` via `IPolicyConfig` right from the **Master Output** header. Also enumerates sessions from the separate default `eCommunications` endpoint so Discord/Teams calls always appear.
+- Added 2 unit tests (`auto_trigger_defaults_off_and_smooth_fade_on`, `ease_out_cubic_bounds_and_curve`) — **11/11 passing**.
+
+### Changed
+- **Refactored UI architecture:** Split monolithic `src/ui.rs` into focused modules under `src/ui/`: `mod.rs`, `theme.rs`, `auto.rs`, `mixer.rs`, `modes.rs`, `categories.rs`, and `settings.rs`.
+- Friendly app names added for `PUBG` (`tslgame.exe`) and `NVIDIA` (`nvcontainer.exe`).
+
 ## [0.3.1] - 2026-12-24
 
 ### Added

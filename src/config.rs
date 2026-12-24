@@ -67,6 +67,31 @@ pub struct UsageEntry {
     pub samples: u32,
 }
 
+/// Dedicated settings controlling opt-in Auto-Trigger behavior.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoSettings {
+    /// Seconds to wait before auto-switching (avoids flicker on launchers/alt-tabs).
+    pub debounce_secs: u8,
+    /// Restore the mode you were using before the trigger app opened.
+    pub return_to_previous: bool,
+    /// Fallback mode when no trigger matches (used if return_to_previous is off or empty).
+    pub fallback_mode_id: Option<String>,
+    /// When true, Focus triggers outrank Running triggers.
+    pub prefer_focus: bool,
+}
+
+impl Default for AutoSettings {
+    fn default() -> Self {
+        Self {
+            debounce_secs: 2,
+            return_to_previous: true,
+            fallback_mode_id: None,
+            prefer_focus: false,
+        }
+    }
+}
+
 /// Studio enamel accent palette choices offered in the custom mode creator.
 pub const MODE_COLORS: &[&str] = &[
     "#F0A830", // Studio Amber
@@ -381,6 +406,8 @@ pub struct Config {
     pub launch_at_startup: bool,
     pub auto_trigger: bool,
     pub auto_apply_on_open: bool,
+    pub smooth_fade: bool,
+    pub auto_settings: AutoSettings,
     pub hotkeys: GlobalHotkeys,
     pub categories: BTreeMap<String, String>,
     pub groups: Vec<VolumeGroup>,
@@ -398,8 +425,10 @@ impl Default for Config {
             intercept_media_volume: true,
             show_osd: true,
             launch_at_startup: false,
-            auto_trigger: true,
+            auto_trigger: false,
             auto_apply_on_open: false,
+            smooth_fade: true,
+            auto_settings: AutoSettings::default(),
             hotkeys: GlobalHotkeys::default(),
             categories: BTreeMap::new(),
             groups: Vec::new(),
@@ -659,5 +688,14 @@ mod tests {
         assert_eq!(parse_hex_color("#EF4444"), (0xEF, 0x44, 0x44));
         assert_eq!(parse_hex_color("10B981"), (0x10, 0xB9, 0x81));
         assert_eq!(parse_hex_color("invalid"), (0xF0, 0xA8, 0x30));
+    }
+
+    #[test]
+    fn auto_trigger_defaults_off_and_smooth_fade_on() {
+        let cfg = Config::default();
+        assert!(!cfg.auto_trigger);
+        assert!(cfg.smooth_fade);
+        assert_eq!(cfg.auto_settings.debounce_secs, 2);
+        assert!(cfg.auto_settings.return_to_previous);
     }
 }

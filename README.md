@@ -2,7 +2,7 @@
 
 **Fader** is a lightweight Rust Windows app that automatically fades and balances your app volumes based on custom modes—like **Competitive**, **Story**, or **Discord**.
 
-Built as a single **~0.76 MB native executable** with zero Chromium/Electron bloat: pure Rust, Windows Core Audio (WASAPI), Direct2D/DirectWrite, and low-level hardware wheel & hotkey hooks.
+Built as a single **~0.80 MB native executable** with zero Chromium/Electron bloat: pure Rust, Windows Core Audio (WASAPI), Direct2D/DirectWrite, and low-level hardware wheel & hotkey hooks.
 
 <p align="center">
   <img src="docs/screenshots/auto.png" alt="Fader Auto tab" width="260" />
@@ -12,7 +12,10 @@ Built as a single **~0.76 MB native executable** with zero Chromium/Electron blo
 
 ## Why Fader?
 
-- **Tiny & fast:** Single standalone native Windows `.exe` (~0.76 MB), minimal idle CPU, and instant popup response.
+- **Tiny & fast:** Single standalone native Windows `.exe` (~0.80 MB), minimal idle CPU, and instant popup response.
+- **Smooth 250ms fading:** Mode and Auto-Mix switches smoothly ramp volumes with a cubic ease-out curve (cancelled instantly if you grab a slider).
+- **Output Device Switcher & `eCommunications`:** Click the device pill next to **Master Output** to switch Speakers/Headphones across Console, Multimedia, and Communications roles; Discord/Teams calls on a separate headset always appear.
+- **Opt-in Auto-Trigger Modes:** Off by default — flip the **Auto** pill in the top strip whenever you want automatic switching, with dedicated settings (wait delay, restore on close, fallback mode, priority) in **Keys**.
 - **Smart Categories:** Auto-detects **`@game_comp`** (Valorant, CS2, League, Apex...), **`@game_story`** (known story titles + Steam/Epic/Xbox install-path heuristic), **`@music`** (Spotify, YouTube Music, Apple Music, VLC...), **`@social`** (Discord, Teams, WhatsApp, Telegram...), and **`@browser`**. Click any app's category label to re-categorize it.
 - **Browser website rules (`site:`):** Match browser window titles like `site:youtube` so YouTube can play louder than other sites. *(Windows shares one WASAPI session per browser process, so background tabs in the same window share the browser's slider.)*
 - **Auto-Trigger Modes:** Automatically switches to **Competitive** or **Story** when a matching game/app launches or gains focus, with 2s debounce, automatic restore on close, manual-override hold, and silent rule enforcement for newly opened apps.
