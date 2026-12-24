@@ -1,19 +1,20 @@
 use crate::app_state::{
-    set_launch_at_startup, DragTarget, HitAction, HitZone, HotkeyTarget, ModeEditor, RectF, Tab,
-    TextField,
+    set_launch_at_startup, DragTarget, EditorTab, HitAction, HitZone, HotkeyTarget, ModeEditor,
+    RectF, Tab, TextField,
 };
 use crate::audio::{
     resolve_friendly_name, AudioCommand, AudioFeedback, AudioHandle, AudioSnapshot,
 };
 use crate::config::{
     parse_hex_color, Config, Hotkey, VolumeGroup, WheelTarget, MODE_COLORS, SITE_PREFIX,
-    TARGET_ACTIVE, TARGET_BROWSER, TARGET_GAME_COMP, TARGET_GAME_STORY, TARGET_MUSIC,
-    TARGET_OTHERS, TARGET_SOCIAL,
+    TARGET_ACTIVE, TARGET_BROWSER, TARGET_CHATTING, TARGET_GAME_COMP, TARGET_GAME_STORY,
+    TARGET_MUSIC, TARGET_OTHERS, TARGET_SOCIAL,
 };
 use crate::input::{decode_action, InputAction};
 use crate::osd::OsdWindow;
 use crate::smart::{
-    current_context_key, detect_category, pick_auto_trigger, record_usage_sample, suggest_for_app,
+    builtin_exes, current_context_key, detect_category, pick_auto_trigger, record_usage_sample,
+    suggest_for_app, AppCategory,
 };
 use crate::tray::{
     TrayIcon, CMD_MODE_BASE, CMD_MUTE_MASTER, CMD_OPEN_CONFIG, CMD_QUIT, CMD_SHOW_MIXER,
@@ -543,7 +544,10 @@ pub struct AppController {
     pub scroll_auto: f32,
     pub scroll_mixer: f32,
     pub scroll_modes: f32,
+    pub scroll_categories: f32,
     pub scroll_bindings: f32,
+    pub selected_category: String,
+    pub cat_exe_input: String,
     pub editor: Option<ModeEditor>,
     pub focused_field: TextField,
     pub recording_target: Option<HotkeyTarget>,
@@ -652,7 +656,10 @@ impl AppController {
                 scroll_auto: 0.0,
                 scroll_mixer: 0.0,
                 scroll_modes: 0.0,
+                scroll_categories: 0.0,
                 scroll_bindings: 0.0,
+                selected_category: TARGET_SOCIAL.to_string(),
+                cat_exe_input: String::new(),
                 editor: None,
                 focused_field: TextField::None,
                 recording_target: None,
@@ -1429,6 +1436,43 @@ impl AppController {
                     });
                 }
             }
+            HitAction::EditorTab(t) => {
+                if let Some(ed) = &mut self.editor {
+                    ed.tab = t;
+                    ed.scroll_y = 0.0;
+                }
+            }
+            HitAction::SelectCategory(tag) => {
+                self.selected_category = tag;
+                self.scroll_categories = 0.0;
+            }
+            HitAction::AssignAppCategory { exe, tag } => {
+                if let Ok(mut cfg) = self.config.lock() {
+                    cfg.categories.insert(exe.to_ascii_lowercase(), tag);
+                    let _ = cfg.save();
+                }
+            }
+            HitAction::RemoveAppCategory(exe) => {
+                if let Ok(mut cfg) = self.config.lock() {
+                    cfg.categories.remove(&exe.to_ascii_lowercase());
+                    let _ = cfg.save();
+                }
+            }
+            HitAction::AddCustomCategoryExe => {
+                let raw = self.cat_exe_input.trim().to_string();
+                if !raw.is_empty() {
+                    let exe = if raw.to_ascii_lowercase().ends_with(".exe") {
+                        raw.to_ascii_lowercase()
+                    } else {
+                        format!("{}.exe", raw.to_ascii_lowercase())
+                    };
+                    if let Ok(mut cfg) = self.config.lock() {
+                        cfg.categories.insert(exe, self.selected_category.clone());
+                        let _ = cfg.save();
+                    }
+                    self.cat_exe_input.clear();
+                }
+            }
             HitAction::EditorCancel => {
                 self.editor = None;
                 self.focused_field = TextField::None;
@@ -1804,10 +1848,11 @@ impl AppController {
             let tab_y = bank_y + bank_h;
             let tab_h = 32.0;
             let tabs = [
-                (Tab::Auto, "Auto", 46.0),
-                (Tab::Mixer, "Mixer", 50.0),
-                (Tab::Modes, "Modes", 54.0),
-                (Tab::Bindings, "Wheel & Keys", 92.0),
+                (Tab::Auto, "Auto", 42.0),
+                (Tab::Mixer, "Mixer", 46.0),
+                (Tab::Modes, "Modes", 50.0),
+                (Tab::Categories, "Categories", 72.0),
+                (Tab::Bindings, "Keys", 42.0),
             ];
             let mut tx = PAD_X;
             for (t, label, tw) in tabs {
@@ -1909,6 +1954,24 @@ impl AppController {
                         );
                     }
                 }
+                Tab::Categories => {
+                    self.render_categories(
+                        &cfg,
+                        &snap,
+                        content_top,
+                        content_bot,
+                        &well,
+                        &hover,
+                        &line,
+                        &ink,
+                        &ink_sec,
+                        &ink_dim,
+                        &amber,
+                        &amber_soft,
+                        &red,
+                        &red_soft,
+                    );
+                }
                 Tab::Bindings => {
                     self.render_bindings(
                         &cfg,
@@ -1947,6 +2010,33 @@ impl AppController {
                 &r.fmt_mono_right,
                 if matches!(cfg.wheel_target, WheelTarget::Master) { &ink_sec } else { &amber },
             );
+
+            // --- Hover Tooltip Pill (crisp brief hint on hovered button/control) ---
+            if matches!(self.dragging, DragTarget::None) && self.recording_target.is_none() {
+                if let Some(zone) = self
+                    .hit_zones
+                    .iter()
+                    .rev()
+                    .find(|z| z.rect.contains(self.hover_x, self.hover_y))
+                {
+                    if let Some(hint) = hover_hint_for(&zone.action) {
+                        let est_w = (hint.len() as f32 * 6.0 + 18.0).clamp(80.0, WIN_W - 24.0);
+                        let th = 22.0;
+                        let cx = (zone.rect.l + zone.rect.r) * 0.5;
+                        let tx = (cx - est_w * 0.5).clamp(10.0, WIN_W - est_w - 10.0);
+                        let ty = if zone.rect.t > 56.0 {
+                            zone.rect.t - th - 5.0
+                        } else {
+                            zone.rect.b + 5.0
+                        };
+                        let tr = RectF::new(tx, ty, tx + est_w, ty + th);
+                        let tip_bg = r.brush((0x20, 0x20, 0x1D), 0.97);
+                        r.fill_round(tr, 5.0, &tip_bg);
+                        r.stroke_round(tr, 5.0, &amber, 0.8);
+                        r.text(hint, tr, &r.fmt_small_center, &ink);
+                    }
+                }
+            }
 
             let _ = self.renderer.rt.EndDraw(None, None);
 
@@ -2821,6 +2911,212 @@ impl AppController {
     }
 
     #[allow(clippy::too_many_arguments)]
+    unsafe fn render_categories(
+        &mut self,
+        cfg: &Config,
+        snap: &AudioSnapshot,
+        top: f32,
+        bot: f32,
+        well: &ID2D1SolidColorBrush,
+        hover: &ID2D1SolidColorBrush,
+        line: &ID2D1SolidColorBrush,
+        ink: &ID2D1SolidColorBrush,
+        ink_sec: &ID2D1SolidColorBrush,
+        ink_dim: &ID2D1SolidColorBrush,
+        amber: &ID2D1SolidColorBrush,
+        amber_soft: &ID2D1SolidColorBrush,
+        red: &ID2D1SolidColorBrush,
+        red_soft: &ID2D1SolidColorBrush,
+    ) {
+        let r = &self.renderer;
+        let cats = [
+            (TARGET_GAME_COMP, "Comp"),
+            (TARGET_GAME_STORY, "Story"),
+            (TARGET_MUSIC, "Music"),
+            (TARGET_SOCIAL, "Social"),
+            (TARGET_CHATTING, "Chatting"),
+            (TARGET_BROWSER, "Browser"),
+        ];
+
+        // Category selector strip
+        let mut px = PAD_X;
+        let py = top + 10.0;
+        for (tag, short) in cats {
+            let pw = (short.len() as f32 * 6.8 + 16.0).max(52.0);
+            let pr = RectF::new(px, py, px + pw, py + 24.0);
+            let active = self.selected_category.eq_ignore_ascii_case(tag);
+            if active {
+                r.fill_round(pr, RAD_CTRL, amber_soft);
+                r.stroke_round(pr, RAD_CTRL, amber, 1.0);
+            } else if pr.contains(self.hover_x, self.hover_y) {
+                r.fill_round(pr, RAD_CTRL, hover);
+            } else {
+                r.stroke_round(pr, RAD_CTRL, line, 1.0);
+            }
+            r.text(short, pr, &r.fmt_small_center, if active { amber } else { ink_sec });
+            self.hit_zones.push(HitZone {
+                rect: pr,
+                action: HitAction::SelectCategory(tag.to_string()),
+            });
+            px += pw + 5.0;
+        }
+
+        // Custom app.exe input to add directly to selected category
+        let in_y = py + 34.0;
+        let focused = self.focused_field == TextField::CategoryExe;
+        let in_r = RectF::new(PAD_X, in_y, WIN_W - 76.0, in_y + 28.0);
+        r.fill_round(in_r, RAD_CTRL, well);
+        r.stroke_round(in_r, RAD_CTRL, if focused { amber } else { line }, 1.0);
+        let in_txt = if self.cat_exe_input.is_empty() && !focused {
+            "Add app (e.g. discord.exe or cs2.exe)".to_string()
+        } else if focused {
+            format!("{}|", self.cat_exe_input)
+        } else {
+            self.cat_exe_input.clone()
+        };
+        r.text(
+            &in_txt,
+            RectF::new(in_r.l + 10.0, in_r.t, in_r.r - 10.0, in_r.b),
+            &r.fmt_mono,
+            if self.cat_exe_input.is_empty() && !focused { ink_dim } else { ink },
+        );
+        self.hit_zones.push(HitZone {
+            rect: in_r,
+            action: HitAction::EditorFocusField(TextField::CategoryExe),
+        });
+
+        let add_r = RectF::new(WIN_W - 70.0, in_y, WIN_W - PAD_X, in_y + 28.0);
+        r.fill_round(add_r, RAD_CTRL, amber_soft);
+        r.stroke_round(add_r, RAD_CTRL, amber, 1.0);
+        r.text("Add", add_r, &r.fmt_small_center, amber);
+        self.hit_zones.push(HitZone {
+            rect: add_r,
+            action: HitAction::AddCustomCategoryExe,
+        });
+
+        // Quick-add currently running apps
+        let mut qx = PAD_X;
+        let qy = in_y + 34.0;
+        let mut shown = 0usize;
+        for app in &snap.apps {
+            if app.key == "__system__" || shown >= 4 {
+                continue;
+            }
+            let cur = detect_category(&app.exe_name, &app.exe_path, &cfg.categories);
+            if cur.target_tag().eq_ignore_ascii_case(&self.selected_category) {
+                continue;
+            }
+            let w = (app.display_name.len() as f32 * 6.3 + 22.0).clamp(62.0, 126.0);
+            if qx + w > WIN_W - PAD_X {
+                break;
+            }
+            let qr = RectF::new(qx, qy, qx + w, qy + 22.0);
+            r.stroke_round(qr, RAD_CTRL, line, 1.0);
+            r.text(&format!("+ {}", app.display_name), qr, &r.fmt_small_center, ink_sec);
+            self.hit_zones.push(HitZone {
+                rect: qr,
+                action: HitAction::AssignAppCategory {
+                    exe: app.exe_name.clone(),
+                    tag: self.selected_category.clone(),
+                },
+            });
+            qx += w + 5.0;
+            shown += 1;
+        }
+
+        let list_top = if shown > 0 { qy + 30.0 } else { in_y + 38.0 };
+        r.hline(PAD_X, WIN_W - PAD_X, list_top, line, 1.0);
+
+        let sel_cat = AppCategory::from_tag(&self.selected_category).unwrap_or(AppCategory::Social);
+        let custom_items: Vec<String> = cfg
+            .categories
+            .iter()
+            .filter(|(_, tag)| tag.eq_ignore_ascii_case(&self.selected_category))
+            .map(|(exe, _)| exe.clone())
+            .collect();
+        let builtin_items = builtin_exes(sel_cat);
+
+        let mut rows: Vec<(String, bool)> = Vec::new();
+        for exe in custom_items {
+            rows.push((exe, true));
+        }
+        for &exe in builtin_items {
+            let overridden_elsewhere = cfg
+                .categories
+                .get(&exe.to_ascii_lowercase())
+                .map(|t| !t.eq_ignore_ascii_case(&self.selected_category))
+                .unwrap_or(false);
+            if !overridden_elsewhere && !rows.iter().any(|(e, _)| e.eq_ignore_ascii_case(exe)) {
+                rows.push((exe.to_string(), false));
+            }
+        }
+
+        let row_h = 34.0;
+        let max_scroll = (rows.len() as f32 * row_h - (bot - list_top - 4.0)).max(0.0);
+        self.scroll_categories = self.scroll_categories.clamp(0.0, max_scroll);
+
+        r.rt.PushAxisAlignedClip(
+            &D2D_RECT_F {
+                left: 0.0,
+                top: list_top + 1.0,
+                right: WIN_W,
+                bottom: bot,
+            },
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        );
+
+        if rows.is_empty() {
+            r.text(
+                "No apps assigned yet. Add one above.",
+                RectF::new(PAD_X, list_top + 24.0, WIN_W - PAD_X, list_top + 52.0),
+                &r.fmt_small_center,
+                ink_dim,
+            );
+        }
+
+        for (i, (exe, is_custom)) in rows.iter().enumerate() {
+            let y = list_top + 4.0 + i as f32 * row_h - self.scroll_categories;
+            if y + row_h < list_top || y > bot {
+                continue;
+            }
+            let friendly = resolve_friendly_name(exe, "");
+            r.text(
+                &friendly,
+                RectF::new(PAD_X, y, 220.0, y + row_h),
+                if *is_custom { &r.fmt_body_bold } else { &r.fmt_body },
+                if *is_custom { ink } else { ink_sec },
+            );
+            r.text(
+                exe,
+                RectF::new(210.0, y, WIN_W - 60.0, y + row_h),
+                &r.fmt_mono,
+                ink_dim,
+            );
+            if *is_custom {
+                let del_r = RectF::new(WIN_W - 42.0, y + 6.0, WIN_W - PAD_X, y + row_h - 6.0);
+                let hov = del_r.contains(self.hover_x, self.hover_y);
+                if hov {
+                    r.fill_round(del_r, RAD_CTRL, red_soft);
+                }
+                icon_close(r, (del_r.l + del_r.r) * 0.5, (del_r.t + del_r.b) * 0.5, 3.8, if hov { red } else { ink_sec });
+                if y + 6.0 >= list_top - 4.0 && y + row_h <= bot + 4.0 {
+                    self.hit_zones.push(HitZone {
+                        rect: del_r,
+                        action: HitAction::RemoveAppCategory(exe.clone()),
+                    });
+                }
+            } else {
+                r.text("built-in", RectF::new(WIN_W - 76.0, y, WIN_W - PAD_X, y + row_h), &r.fmt_mono_right, ink_dim);
+            }
+            if i + 1 < rows.len() {
+                r.hline(PAD_X, WIN_W - PAD_X, y + row_h, line, 1.0);
+            }
+        }
+
+        r.rt.PopAxisAlignedClip();
+    }
+
+    #[allow(clippy::too_many_arguments)]
     unsafe fn render_mode_editor(
         &mut self,
         snap: &AudioSnapshot,
@@ -2846,8 +3142,8 @@ impl AppController {
 
         // Header bar
         r.text(
-            if ed.is_new { "New custom mode" } else { "Edit mode" },
-            RectF::new(PAD_X, top + 8.0, 240.0, top + 34.0),
+            if ed.is_new { "New mode" } else { "Edit mode" },
+            RectF::new(PAD_X, top + 8.0, 150.0, top + 34.0),
             &r.fmt_body_bold,
             ink,
         );
@@ -2870,248 +3166,259 @@ impl AppController {
             action: HitAction::EditorSave,
         });
 
-        // Mode name field
-        let name_y = top + 44.0;
-        let name_r = RectF::new(PAD_X, name_y, 246.0, name_y + 30.0);
-        let name_focused = self.focused_field == TextField::ModeName;
-        r.fill_round(name_r, RAD_CTRL, well);
-        r.stroke_round(name_r, RAD_CTRL, if name_focused { &mc } else { line }, 1.0);
-        let display_name = if name_focused { format!("{}|", ed.name) } else { ed.name.clone() };
-        r.text(
-            &display_name,
-            RectF::new(name_r.l + 10.0, name_r.t, name_r.r - 10.0, name_r.b),
-            &r.fmt_body,
-            ink,
-        );
-        self.hit_zones.push(HitZone {
-            rect: name_r,
-            action: HitAction::EditorFocusField(TextField::ModeName),
-        });
-
-        // Hotkey recorder
-        let rec_active = self.recording_target == Some(HotkeyTarget::EditorHotkey);
-        let hk_r = RectF::new(254.0, name_y, WIN_W - 46.0, name_y + 30.0);
-        r.fill_round(hk_r, RAD_CTRL, if rec_active { &mc_soft } else { well });
-        r.stroke_round(hk_r, RAD_CTRL, if rec_active { &mc } else { line }, 1.0);
-        let hk_label = if rec_active {
-            "Press key...".to_string()
-        } else {
-            ed.hotkey.as_ref().map(|h| h.display()).unwrap_or_else(|| "Set hotkey".to_string())
-        };
-        r.text(&hk_label, hk_r, &r.fmt_mono_center, if rec_active { &mc } else { ink });
-        self.hit_zones.push(HitZone {
-            rect: hk_r,
-            action: HitAction::EditorRecordHotkey,
-        });
-
-        let hk_clr = RectF::new(WIN_W - 42.0, name_y, WIN_W - PAD_X, name_y + 30.0);
-        if hk_clr.contains(self.hover_x, self.hover_y) {
-            r.fill_round(hk_clr, RAD_CTRL, red_soft);
-        }
-        icon_close(r, (hk_clr.l + hk_clr.r) * 0.5, (hk_clr.t + hk_clr.b) * 0.5, 4.0, ink_sec);
-        self.hit_zones.push(HitZone {
-            rect: hk_clr,
-            action: HitAction::EditorClearHotkey,
-        });
-
-        // Studio enamel color swatches + Capture Current Mix
-        let col_y = name_y + 38.0;
-        for (i, hex) in MODE_COLORS.iter().enumerate() {
-            let cx = PAD_X + 9.0 + i as f32 * 24.0;
-            let cy = col_y + 13.0;
-            let (sr, sg, sb) = parse_hex_color(hex);
-            let sw = r.brush((sr, sg, sb), 1.0);
-            r.fill_circle(cx, cy, 7.0, &sw);
-            if ed.color.eq_ignore_ascii_case(hex) {
-                r.stroke_circle(cx, cy, 10.0, ink, 1.3);
+        // Basic / Advanced sub-tabs (clean underline)
+        let sub_y = top + 38.0;
+        let sub_h = 26.0;
+        for (i, (et, lbl)) in [(EditorTab::Basic, "Basic"), (EditorTab::Advanced, "Advanced")].iter().enumerate() {
+            let sr = RectF::new(PAD_X + i as f32 * 82.0, sub_y, PAD_X + i as f32 * 82.0 + 72.0, sub_y + sub_h);
+            let active = ed.tab == *et;
+            r.text(lbl, sr, if active { &r.fmt_small_bold } else { &r.fmt_small }, if active { ink } else { ink_sec });
+            if active {
+                r.fill_rect(RectF::new(sr.l + 4.0, sub_y + sub_h - 2.0, sr.r - 4.0, sub_y + sub_h), &mc);
             }
             self.hit_zones.push(HitZone {
-                rect: RectF::new(cx - 10.0, col_y + 2.0, cx + 10.0, col_y + 24.0),
-                action: HitAction::EditorPickColor((*hex).to_string()),
+                rect: sr,
+                action: HitAction::EditorTab(*et),
             });
         }
+        r.hline(PAD_X, WIN_W - PAD_X, sub_y + sub_h, line, 1.0);
 
-        let cap_r = RectF::new(WIN_W - 166.0, col_y, WIN_W - PAD_X, col_y + 26.0);
-        r.fill_round(cap_r, RAD_CTRL, if cap_r.contains(self.hover_x, self.hover_y) { hover } else { well });
-        r.stroke_round(cap_r, RAD_CTRL, line, 1.0);
-        r.text("Capture current mix", cap_r, &r.fmt_small_center, ink);
-        self.hit_zones.push(HitZone {
-            rect: cap_r,
-            action: HitAction::EditorCaptureCurrent,
-        });
-
-        // Optional Master volume override
-        let mst_y = col_y + 34.0;
-        let sw_r = RectF::new(PAD_X, mst_y + 6.0, PAD_X + 34.0, mst_y + 24.0);
-        draw_switch(r, sw_r, ed.set_master, &mc, well, line, ink);
-        r.text("Master", RectF::new(PAD_X + 42.0, mst_y, 110.0, mst_y + 30.0), &r.fmt_small_bold, if ed.set_master { ink } else { ink_sec });
-        self.hit_zones.push(HitZone {
-            rect: RectF::new(PAD_X, mst_y, 108.0, mst_y + 30.0),
-            action: HitAction::EditorToggleSetMaster,
-        });
-
-        let m_slider = RectF::new(116.0, mst_y + 6.0, WIN_W - 92.0, mst_y + 24.0);
-        let master_disabled = !ed.set_master;
-        draw_fader(
-            r,
-            m_slider,
-            ed.master_volume as f32 / 100.0,
-            0.0,
-            ed.master_mute,
-            if master_disabled { tick } else { &mc },
-            if master_disabled { ink_sec } else { ink },
-            well,
-            tick,
-            red,
-            green,
-            amber,
-            false,
-        );
-        self.hit_zones.push(HitZone {
-            rect: m_slider,
-            action: HitAction::EditorMasterSlider,
-        });
-
-        let mm_r = RectF::new(WIN_W - 86.0, mst_y + 4.0, WIN_W - 60.0, mst_y + 26.0);
-        icon_speaker(r, (mm_r.l + mm_r.r) * 0.5, (mm_r.t + mm_r.b) * 0.5, ed.master_mute, if ed.master_mute { red } else { ink_sec });
-        self.hit_zones.push(HitZone {
-            rect: mm_r,
-            action: HitAction::EditorMasterMute,
-        });
-        let ed_master_lbl = if ed.master_mute { "Mute".to_string() } else { format!("{}%", ed.master_volume) };
-        r.text(&ed_master_lbl, RectF::new(WIN_W - 58.0, mst_y, WIN_W - PAD_X, mst_y + 30.0), &r.fmt_mono_right, if ed.master_mute { red } else { ink });
-
-        r.hline(PAD_X, WIN_W - PAD_X, mst_y + 34.0, line, 1.0);
-
-        // Quick-add presets + custom exe input
-        let add_y = mst_y + 42.0;
-        let p_act = RectF::new(PAD_X, add_y, 94.0, add_y + 26.0);
-        r.fill_round(p_act, RAD_CTRL, well);
-        r.stroke_round(p_act, RAD_CTRL, line, 1.0);
-        r.text("+ @active", p_act, &r.fmt_mono_center, ink);
-        self.hit_zones.push(HitZone {
-            rect: p_act,
-            action: HitAction::EditorAddRulePreset {
-                target: TARGET_ACTIVE.into(),
-                label: "Focused App".into(),
-            },
-        });
-
-        let p_oth = RectF::new(100.0, add_y, 178.0, add_y + 26.0);
-        r.fill_round(p_oth, RAD_CTRL, well);
-        r.stroke_round(p_oth, RAD_CTRL, line, 1.0);
-        r.text("+ @others", p_oth, &r.fmt_mono_center, ink);
-        self.hit_zones.push(HitZone {
-            rect: p_oth,
-            action: HitAction::EditorAddRulePreset {
-                target: TARGET_OTHERS.into(),
-                label: "All Other Apps".into(),
-            },
-        });
-
-        let exe_focused = self.focused_field == TextField::CustomRuleExe;
-        let exe_r = RectF::new(186.0, add_y, WIN_W - 64.0, add_y + 26.0);
-        r.fill_round(exe_r, RAD_CTRL, well);
-        r.stroke_round(exe_r, RAD_CTRL, if exe_focused { &mc } else { line }, 1.0);
-        let exe_txt = if ed.custom_exe_input.is_empty() && !exe_focused {
-            "app.exe or site:youtube".to_string()
-        } else if exe_focused {
-            format!("{}|", ed.custom_exe_input)
-        } else {
-            ed.custom_exe_input.clone()
-        };
-        r.text(
-            &exe_txt,
-            RectF::new(exe_r.l + 8.0, exe_r.t, exe_r.r - 8.0, exe_r.b),
-            &r.fmt_mono,
-            if ed.custom_exe_input.is_empty() && !exe_focused { ink_sec } else { ink },
-        );
-        self.hit_zones.push(HitZone {
-            rect: exe_r,
-            action: HitAction::EditorFocusField(TextField::CustomRuleExe),
-        });
-
-        let add_btn = RectF::new(WIN_W - 58.0, add_y, WIN_W - PAD_X, add_y + 26.0);
-        r.fill_round(add_btn, RAD_CTRL, &mc_soft);
-        r.text("Add", add_btn, &r.fmt_small_center, ink);
-        self.hit_zones.push(HitZone {
-            rect: add_btn,
-            action: HitAction::EditorAddCustomExe,
-        });
-
-        // Smart Category + Site quick-add chips
-        let cat_y = add_y + 32.0;
-        let quick_cats = [
-            (TARGET_GAME_COMP, "@comp"),
-            (TARGET_GAME_STORY, "@story"),
-            (TARGET_MUSIC, "@music"),
-            (TARGET_SOCIAL, "@social"),
-            (TARGET_BROWSER, "@browser"),
-            ("site:youtube", "YouTube"),
-        ];
-        let mut cx = PAD_X;
-        for (target, short_lbl) in quick_cats {
-            let cw = (short_lbl.len() as f32 * 6.5 + 14.0).max(46.0);
-            if cx + cw > WIN_W - PAD_X {
-                break;
-            }
-            let qr = RectF::new(cx, cat_y, cx + cw, cat_y + 22.0);
-            r.stroke_round(qr, RAD_CTRL, line, 1.0);
-            r.text(short_lbl, qr, &r.fmt_mono_center, ink_sec);
+        let body_y = sub_y + sub_h + 10.0;
+        let rules_top = if ed.tab == EditorTab::Basic {
+            // --- BASIC: Simple, casual mode setup ---
+            let name_r = RectF::new(PAD_X, body_y, WIN_W - PAD_X, body_y + 30.0);
+            let name_focused = self.focused_field == TextField::ModeName;
+            r.fill_round(name_r, RAD_CTRL, well);
+            r.stroke_round(name_r, RAD_CTRL, if name_focused { &mc } else { line }, 1.0);
+            let display_name = if name_focused { format!("{}|", ed.name) } else { ed.name.clone() };
+            r.text(&display_name, RectF::new(name_r.l + 10.0, name_r.t, name_r.r - 10.0, name_r.b), &r.fmt_body, ink);
             self.hit_zones.push(HitZone {
-                rect: qr,
-                action: HitAction::EditorAddRulePreset {
-                    target: target.to_string(),
-                    label: short_lbl.to_string(),
-                },
+                rect: name_r,
+                action: HitAction::EditorFocusField(TextField::ModeName),
             });
-            cx += cw + 5.0;
-        }
 
-        // Auto-trigger quick toggles (click to attach/detach; click trigger pill to flip Running/Focus)
-        let tr_y = cat_y + 28.0;
-        r.text("Trigger:", RectF::new(PAD_X, tr_y, PAD_X + 52.0, tr_y + 22.0), &r.fmt_mono, ink_sec);
-        let mut tx = PAD_X + 56.0;
-        for (t_tag, lbl) in [
-            (TARGET_GAME_COMP, "Comp"),
-            (TARGET_GAME_STORY, "Story"),
-            (TARGET_MUSIC, "Music"),
-            (TARGET_SOCIAL, "Social"),
-        ] {
-            let active_idx = ed
-                .triggers
-                .iter()
-                .position(|t| t.target.eq_ignore_ascii_case(t_tag));
-            let label = match active_idx {
-                Some(i) => format!("{}: {}", lbl, if ed.triggers[i].on == crate::config::TriggerOn::Running { "Run" } else { "Foc" }),
-                None => lbl.to_string(),
-            };
-            let tw = (label.len() as f32 * 6.4 + 14.0).max(48.0);
-            if tx + tw > WIN_W - PAD_X {
-                break;
+            let col_y = body_y + 38.0;
+            for (i, hex) in MODE_COLORS.iter().enumerate() {
+                let cx = PAD_X + 9.0 + i as f32 * 24.0;
+                let cy = col_y + 13.0;
+                let (sr, sg, sb) = parse_hex_color(hex);
+                let sw = r.brush((sr, sg, sb), 1.0);
+                r.fill_circle(cx, cy, 7.0, &sw);
+                if ed.color.eq_ignore_ascii_case(hex) {
+                    r.stroke_circle(cx, cy, 10.0, ink, 1.3);
+                }
+                self.hit_zones.push(HitZone {
+                    rect: RectF::new(cx - 10.0, col_y + 2.0, cx + 10.0, col_y + 24.0),
+                    action: HitAction::EditorPickColor((*hex).to_string()),
+                });
             }
-            let tr_r = RectF::new(tx, tr_y, tx + tw, tr_y + 22.0);
-            if active_idx.is_some() {
-                r.fill_round(tr_r, RAD_CTRL, &mc_soft);
-                r.stroke_round(tr_r, RAD_CTRL, &mc, 1.0);
+
+            let cap_r = RectF::new(WIN_W - 166.0, col_y, WIN_W - PAD_X, col_y + 26.0);
+            r.fill_round(cap_r, RAD_CTRL, if cap_r.contains(self.hover_x, self.hover_y) { hover } else { well });
+            r.stroke_round(cap_r, RAD_CTRL, line, 1.0);
+            r.text("Capture current mix", cap_r, &r.fmt_small_center, ink);
+            self.hit_zones.push(HitZone {
+                rect: cap_r,
+                action: HitAction::EditorCaptureCurrent,
+            });
+
+            // Quick-add currently open apps
+            let mut qx = PAD_X;
+            let qy = col_y + 34.0;
+            let mut shown = 0usize;
+            for app in &snap.apps {
+                if app.key == "__system__" || shown >= 4 {
+                    continue;
+                }
+                if ed.rules.iter().any(|ru| ru.target.eq_ignore_ascii_case(&app.exe_name)) {
+                    continue;
+                }
+                let w = (app.display_name.len() as f32 * 6.4 + 22.0).clamp(62.0, 128.0);
+                if qx + w > WIN_W - PAD_X {
+                    break;
+                }
+                let qr = RectF::new(qx, qy, qx + w, qy + 22.0);
+                r.stroke_round(qr, RAD_CTRL, line, 1.0);
+                r.text(&format!("+ {}", app.display_name), qr, &r.fmt_small_center, ink_sec);
+                self.hit_zones.push(HitZone {
+                    rect: qr,
+                    action: HitAction::EditorAddRulePreset {
+                        target: app.exe_name.clone(),
+                        label: app.display_name.clone(),
+                    },
+                });
+                qx += w + 5.0;
+                shown += 1;
+            }
+            if shown > 0 { qy + 30.0 } else { col_y + 36.0 }
+        } else {
+            // --- ADVANCED: Hotkey, Master override, Auto-triggers, Categories & site: rules ---
+            let rec_active = self.recording_target == Some(HotkeyTarget::EditorHotkey);
+            r.text("Hotkey", RectF::new(PAD_X, body_y, 70.0, body_y + 28.0), &r.fmt_small, ink_sec);
+            let hk_r = RectF::new(82.0, body_y, WIN_W - 46.0, body_y + 28.0);
+            r.fill_round(hk_r, RAD_CTRL, if rec_active { &mc_soft } else { well });
+            r.stroke_round(hk_r, RAD_CTRL, if rec_active { &mc } else { line }, 1.0);
+            let hk_label = if rec_active {
+                "Press key...".to_string()
             } else {
-                r.stroke_round(tr_r, RAD_CTRL, line, 1.0);
-            }
-            r.text(&label, tr_r, &r.fmt_mono_center, if active_idx.is_some() { ink } else { ink_sec });
+                ed.hotkey.as_ref().map(|h| h.display()).unwrap_or_else(|| "Set hotkey".to_string())
+            };
+            r.text(&hk_label, hk_r, &r.fmt_mono_center, if rec_active { &mc } else { ink });
             self.hit_zones.push(HitZone {
-                rect: tr_r,
-                action: match active_idx {
-                    Some(i) => HitAction::EditorCycleTriggerMode(i),
-                    None => HitAction::EditorToggleTrigger(t_tag.to_string()),
-                },
+                rect: hk_r,
+                action: HitAction::EditorRecordHotkey,
             });
-            tx += tw + 5.0;
-        }
+            let hk_clr = RectF::new(WIN_W - 42.0, body_y, WIN_W - PAD_X, body_y + 28.0);
+            if hk_clr.contains(self.hover_x, self.hover_y) {
+                r.fill_round(hk_clr, RAD_CTRL, red_soft);
+            }
+            icon_close(r, (hk_clr.l + hk_clr.r) * 0.5, (hk_clr.t + hk_clr.b) * 0.5, 4.0, ink_sec);
+            self.hit_zones.push(HitZone {
+                rect: hk_clr,
+                action: HitAction::EditorClearHotkey,
+            });
 
-        // Scrollable hairline-separated rule faders
-        let _ = snap;
-        let _ = SITE_PREFIX;
-        let rules_top = tr_y + 30.0;
+            // Master volume override
+            let mst_y = body_y + 36.0;
+            let sw_r = RectF::new(PAD_X, mst_y + 6.0, PAD_X + 34.0, mst_y + 24.0);
+            draw_switch(r, sw_r, ed.set_master, &mc, well, line, ink);
+            r.text("Master", RectF::new(PAD_X + 42.0, mst_y, 110.0, mst_y + 30.0), &r.fmt_small_bold, if ed.set_master { ink } else { ink_sec });
+            self.hit_zones.push(HitZone {
+                rect: RectF::new(PAD_X, mst_y, 108.0, mst_y + 30.0),
+                action: HitAction::EditorToggleSetMaster,
+            });
+
+            let m_slider = RectF::new(116.0, mst_y + 6.0, WIN_W - 92.0, mst_y + 24.0);
+            let master_disabled = !ed.set_master;
+            draw_fader(
+                r,
+                m_slider,
+                ed.master_volume as f32 / 100.0,
+                0.0,
+                ed.master_mute,
+                if master_disabled { tick } else { &mc },
+                if master_disabled { ink_sec } else { ink },
+                well,
+                tick,
+                red,
+                green,
+                amber,
+                false,
+            );
+            self.hit_zones.push(HitZone {
+                rect: m_slider,
+                action: HitAction::EditorMasterSlider,
+            });
+
+            let mm_r = RectF::new(WIN_W - 86.0, mst_y + 4.0, WIN_W - 60.0, mst_y + 26.0);
+            icon_speaker(r, (mm_r.l + mm_r.r) * 0.5, (mm_r.t + mm_r.b) * 0.5, ed.master_mute, if ed.master_mute { red } else { ink_sec });
+            self.hit_zones.push(HitZone {
+                rect: mm_r,
+                action: HitAction::EditorMasterMute,
+            });
+            let ed_master_lbl = if ed.master_mute { "Mute".to_string() } else { format!("{}%", ed.master_volume) };
+            r.text(&ed_master_lbl, RectF::new(WIN_W - 58.0, mst_y, WIN_W - PAD_X, mst_y + 30.0), &r.fmt_mono_right, if ed.master_mute { red } else { ink });
+
+            // Auto-triggers
+            let tr_y = mst_y + 36.0;
+            r.text("Trigger:", RectF::new(PAD_X, tr_y, PAD_X + 52.0, tr_y + 22.0), &r.fmt_mono, ink_sec);
+            let mut tx = PAD_X + 56.0;
+            for (t_tag, lbl) in [
+                (TARGET_GAME_COMP, "Comp"),
+                (TARGET_GAME_STORY, "Story"),
+                (TARGET_MUSIC, "Music"),
+                (TARGET_SOCIAL, "Social"),
+                (TARGET_CHATTING, "Chat"),
+            ] {
+                let active_idx = ed.triggers.iter().position(|t| t.target.eq_ignore_ascii_case(t_tag));
+                let label = match active_idx {
+                    Some(i) => format!("{}:{}", lbl, if ed.triggers[i].on == crate::config::TriggerOn::Running { "R" } else { "F" }),
+                    None => lbl.to_string(),
+                };
+                let tw = (label.len() as f32 * 6.5 + 12.0).max(44.0);
+                if tx + tw > WIN_W - PAD_X {
+                    break;
+                }
+                let tr_r = RectF::new(tx, tr_y, tx + tw, tr_y + 22.0);
+                if active_idx.is_some() {
+                    r.fill_round(tr_r, RAD_CTRL, &mc_soft);
+                    r.stroke_round(tr_r, RAD_CTRL, &mc, 1.0);
+                } else {
+                    r.stroke_round(tr_r, RAD_CTRL, line, 1.0);
+                }
+                r.text(&label, tr_r, &r.fmt_mono_center, if active_idx.is_some() { ink } else { ink_sec });
+                self.hit_zones.push(HitZone {
+                    rect: tr_r,
+                    action: match active_idx {
+                        Some(i) => HitAction::EditorCycleTriggerMode(i),
+                        None => HitAction::EditorToggleTrigger(t_tag.to_string()),
+                    },
+                });
+                tx += tw + 5.0;
+            }
+
+            // Custom app / site: rule input
+            let add_y = tr_y + 30.0;
+            let exe_focused = self.focused_field == TextField::CustomRuleExe;
+            let exe_r = RectF::new(PAD_X, add_y, WIN_W - 64.0, add_y + 26.0);
+            r.fill_round(exe_r, RAD_CTRL, well);
+            r.stroke_round(exe_r, RAD_CTRL, if exe_focused { &mc } else { line }, 1.0);
+            let exe_txt = if ed.custom_exe_input.is_empty() && !exe_focused {
+                "app.exe or site:youtube".to_string()
+            } else if exe_focused {
+                format!("{}|", ed.custom_exe_input)
+            } else {
+                ed.custom_exe_input.clone()
+            };
+            r.text(&exe_txt, RectF::new(exe_r.l + 8.0, exe_r.t, exe_r.r - 8.0, exe_r.b), &r.fmt_mono, if ed.custom_exe_input.is_empty() && !exe_focused { ink_sec } else { ink });
+            self.hit_zones.push(HitZone {
+                rect: exe_r,
+                action: HitAction::EditorFocusField(TextField::CustomRuleExe),
+            });
+            let add_btn = RectF::new(WIN_W - 58.0, add_y, WIN_W - PAD_X, add_y + 26.0);
+            r.fill_round(add_btn, RAD_CTRL, &mc_soft);
+            r.text("Add", add_btn, &r.fmt_small_center, ink);
+            self.hit_zones.push(HitZone {
+                rect: add_btn,
+                action: HitAction::EditorAddCustomExe,
+            });
+
+            // Category & website quick chips
+            let cat_y = add_y + 32.0;
+            let quick_cats = [
+                (TARGET_ACTIVE, "@active"),
+                (TARGET_OTHERS, "@others"),
+                (TARGET_GAME_COMP, "@comp"),
+                (TARGET_GAME_STORY, "@story"),
+                (TARGET_MUSIC, "@music"),
+                (TARGET_SOCIAL, "@social"),
+                (TARGET_CHATTING, "@chat"),
+                (TARGET_BROWSER, "@web"),
+                ("site:youtube", "YouTube"),
+            ];
+            let mut cx = PAD_X;
+            let mut cy = cat_y;
+            for (target, short_lbl) in quick_cats {
+                let cw = (short_lbl.len() as f32 * 6.4 + 12.0).max(44.0);
+                if cx + cw > WIN_W - PAD_X {
+                    cx = PAD_X;
+                    cy += 26.0;
+                }
+                let qr = RectF::new(cx, cy, cx + cw, cy + 22.0);
+                r.stroke_round(qr, RAD_CTRL, line, 1.0);
+                r.text(short_lbl, qr, &r.fmt_mono_center, ink_sec);
+                self.hit_zones.push(HitZone {
+                    rect: qr,
+                    action: HitAction::EditorAddRulePreset {
+                        target: target.to_string(),
+                        label: short_lbl.to_string(),
+                    },
+                });
+                cx += cw + 5.0;
+            }
+            cy + 30.0
+        };
+        r.hline(PAD_X, WIN_W - PAD_X, rules_top - 2.0, line, 1.0);
         let row_h = 54.0;
         let max_scroll = (ed.rules.len() as f32 * row_h - (bot - rules_top)).max(0.0);
         let scroll_y = ed.scroll_y.clamp(0.0, max_scroll);
@@ -3371,6 +3678,44 @@ impl AppController {
     }
 }
 
+fn hover_hint_for(action: &HitAction) -> Option<&'static str> {
+    match action {
+        HitAction::Close => Some("Hide mixer to tray (Esc)"),
+        HitAction::TogglePin => Some("Keep window open when clicking away"),
+        HitAction::NewMode => Some("Create a new custom volume mode"),
+        HitAction::EditMode(_) => Some("Edit mode settings and volume rules"),
+        HitAction::DuplicateMode(_) => Some("Duplicate this mode"),
+        HitAction::DeleteMode(_) => Some("Delete this mode"),
+        HitAction::SetWheelMaster => Some("Volume wheel controls Master output"),
+        HitAction::SetWheelActive => Some("Volume wheel controls focused app"),
+        HitAction::ToggleWheelApp { .. } => Some("Bind hardware volume wheel to this app"),
+        HitAction::MasterMute => Some("Mute or unmute Master output"),
+        HitAction::AppMute(_) => Some("Mute or unmute this app"),
+        HitAction::AppDragHandle(_) => Some("Drag onto another app to link sliders"),
+        HitAction::CycleAppCategory { .. } => Some("Click to cycle this app's category"),
+        HitAction::GroupMute(_) => Some("Mute or unmute all linked apps"),
+        HitAction::Ungroup(_) => Some("Unlink group back into separate sliders"),
+        HitAction::QuickAddToMode { .. } => Some("Save this app's current level to active mode"),
+        HitAction::ApplyAutoMix => Some("Apply suggested volumes to open apps"),
+        HitAction::ToggleAutoApplyOnOpen => Some("Auto-apply suggestions whenever Fader opens"),
+        HitAction::ResetHistory => Some("Clear learned slider habits"),
+        HitAction::ToggleAutoTrigger => Some("Auto-switch modes when trigger apps open"),
+        HitAction::EditorCaptureCurrent => Some("Snapshot all running app levels"),
+        HitAction::EditorRecordHotkey => Some("Press a key combo to trigger this mode"),
+        HitAction::EditorClearHotkey => Some("Remove hotkey binding"),
+        HitAction::EditorToggleSetMaster => Some("Also change Master volume for this mode"),
+        HitAction::EditorToggleTrigger(_) => Some("Auto-switch to this mode on category"),
+        HitAction::EditorCycleTriggerMode(_) => Some("R = when running, F = when focused"),
+        HitAction::EditorRuleMute(_) => Some("Mute this rule when mode applies"),
+        HitAction::EditorRuleDelete(_) => Some("Remove rule from mode"),
+        HitAction::ToggleInterceptMedia => Some("Use keyboard volume wheel for selected target"),
+        HitAction::CycleScrollModifier => Some("Shortcut + mouse scroll adjusts wheel target"),
+        HitAction::OpenConfigFile => Some("Open config.toml in your default editor"),
+        HitAction::RemoveAppCategory(_) => Some("Remove custom category override"),
+        _ => None,
+    }
+}
+
 fn open_config_in_editor() {
     let path = Config::config_path();
     if !path.exists() {
@@ -3580,6 +3925,9 @@ unsafe extern "system" fn main_wnd_proc(
                         ctrl.scroll_modes = (ctrl.scroll_modes + step).max(0.0);
                     }
                 }
+                Tab::Categories => {
+                    ctrl.scroll_categories = (ctrl.scroll_categories + step).max(0.0);
+                }
                 Tab::Bindings => ctrl.scroll_bindings = (ctrl.scroll_bindings + step).max(0.0),
             }
             let _ = InvalidateRect(hwnd, None, false);
@@ -3621,19 +3969,41 @@ unsafe extern "system" fn main_wnd_proc(
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
+            if vk == VK_RETURN.0 as u32 && ctrl.focused_field == TextField::CategoryExe {
+                let raw = ctrl.cat_exe_input.trim().to_string();
+                if !raw.is_empty() {
+                    let exe = if raw.to_ascii_lowercase().ends_with(".exe") {
+                        raw.to_ascii_lowercase()
+                    } else {
+                        format!("{}.exe", raw.to_ascii_lowercase())
+                    };
+                    if let Ok(mut cfg) = ctrl.config.lock() {
+                        cfg.categories.insert(exe, ctrl.selected_category.clone());
+                        let _ = cfg.save();
+                    }
+                    ctrl.cat_exe_input.clear();
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
             if vk == VK_BACK.0 as u32 && ctrl.focused_field != TextField::None {
-                if let Some(ed) = &mut ctrl.editor {
-                    match ctrl.focused_field {
-                        TextField::ModeName => {
+                match ctrl.focused_field {
+                    TextField::ModeName => {
+                        if let Some(ed) = &mut ctrl.editor {
                             ed.name.pop();
                         }
-                        TextField::CustomRuleExe => {
+                    }
+                    TextField::CustomRuleExe => {
+                        if let Some(ed) = &mut ctrl.editor {
                             ed.custom_exe_input.pop();
                         }
-                        TextField::None => {}
                     }
-                    let _ = InvalidateRect(hwnd, None, false);
+                    TextField::CategoryExe => {
+                        ctrl.cat_exe_input.pop();
+                    }
+                    TextField::None => {}
                 }
+                let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -3642,22 +4012,29 @@ unsafe extern "system" fn main_wnd_proc(
             if ctrl.focused_field != TextField::None && ctrl.recording_target.is_none() {
                 if let Some(ch) = char::from_u32(wparam.0 as u32) {
                     if !ch.is_control() {
-                        if let Some(ed) = &mut ctrl.editor {
-                            match ctrl.focused_field {
-                                TextField::ModeName => {
+                        match ctrl.focused_field {
+                            TextField::ModeName => {
+                                if let Some(ed) = &mut ctrl.editor {
                                     if ed.name.len() < 28 {
                                         ed.name.push(ch);
                                     }
                                 }
-                                TextField::CustomRuleExe => {
+                            }
+                            TextField::CustomRuleExe => {
+                                if let Some(ed) = &mut ctrl.editor {
                                     if ed.custom_exe_input.len() < 40 {
                                         ed.custom_exe_input.push(ch);
                                     }
                                 }
-                                TextField::None => {}
                             }
-                            let _ = InvalidateRect(hwnd, None, false);
+                            TextField::CategoryExe => {
+                                if ctrl.cat_exe_input.len() < 40 {
+                                    ctrl.cat_exe_input.push(ch);
+                                }
+                            }
+                            TextField::None => {}
                         }
+                        let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
             }

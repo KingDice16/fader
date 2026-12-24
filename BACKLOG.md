@@ -34,3 +34,6 @@ Living feature & testing backlog for upcoming releases. Move completed items int
 - [x] Auto-Trigger Modes + 2s debounce + manual hold + new-session enforcement (`v0.3.0`)
 - [x] Adaptive front **Auto** tab with EMA usage learning (`v0.3.0`)
 - [x] Drag-and-drop linked Volume Group sliders (`v0.3.0`)
+- [x] Hover tooltips on buttons and controls (`v0.3.1`)
+- [x] Simplified Mode Maker with `Basic` and `Advanced` tabs (`v0.3.1`)
+- [x] Dedicated `Categories` tab with **Just Chatting** category (`v0.3.1`)

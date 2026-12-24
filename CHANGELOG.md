@@ -14,6 +14,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Overflow/scrollable mode bank strip for >5 custom modes.
 - GitHub Actions workflow to build & attach Windows release `.exe` automatically on `v*` tags.
 
+## [0.3.1] - 2026-12-24
+
+### Added
+- **Hover Tooltips:** Hovering any button, icon, toggle, or category chip displays a crisp floating hint pill explaining what it does.
+- **Simplified Mode Maker (`Basic` | `Advanced`):** Casual options (name, color, `Capture current mix`, running apps, and rule faders) stay up front on **Basic**; power-user options (hotkey recorder, Master override, auto-triggers, category chips, and `site:` rules) live cleanly inside **Advanced**.
+- **Dedicated `Categories` Tab:** Browse and customize apps under **Comp**, **Story**, **Music**, **Social**, **Just Chatting** (`@chatting`), and **Browser** — add running apps in one click, type any `app.exe`, or remove custom overrides.
+
+### Fixed
+- Friendly app names for WhatsApp, Teams (Classic), and TeamSpeak 3 in the Categories list.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

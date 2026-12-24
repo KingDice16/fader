@@ -1,6 +1,6 @@
 use crate::config::{
-    Config, ModeRule, TriggerOn, VolumeMode, TARGET_ACTIVE, TARGET_BROWSER, TARGET_GAME_COMP,
-    TARGET_GAME_STORY, TARGET_MUSIC, TARGET_OTHERS, TARGET_SOCIAL,
+    Config, ModeRule, TriggerOn, VolumeMode, TARGET_ACTIVE, TARGET_BROWSER, TARGET_CHATTING,
+    TARGET_GAME_COMP, TARGET_GAME_STORY, TARGET_MUSIC, TARGET_OTHERS, TARGET_SOCIAL,
 };
 use std::collections::BTreeMap;
 
@@ -11,6 +11,7 @@ pub enum AppCategory {
     GameStory,
     Music,
     Social,
+    JustChatting,
     Browser,
     Other,
 }
@@ -22,6 +23,7 @@ impl AppCategory {
             AppCategory::GameStory => TARGET_GAME_STORY,
             AppCategory::Music => TARGET_MUSIC,
             AppCategory::Social => TARGET_SOCIAL,
+            AppCategory::JustChatting => TARGET_CHATTING,
             AppCategory::Browser => TARGET_BROWSER,
             AppCategory::Other => TARGET_OTHERS,
         }
@@ -33,6 +35,7 @@ impl AppCategory {
             AppCategory::GameStory => "Story Game",
             AppCategory::Music => "Music",
             AppCategory::Social => "Social",
+            AppCategory::JustChatting => "Just Chatting",
             AppCategory::Browser => "Browser",
             AppCategory::Other => "Other",
         }
@@ -44,6 +47,7 @@ impl AppCategory {
             "@game_story" | "game_story" | "story" => Some(AppCategory::GameStory),
             "@music" | "music" => Some(AppCategory::Music),
             "@social" | "social" => Some(AppCategory::Social),
+            "@chatting" | "chatting" | "just_chatting" => Some(AppCategory::JustChatting),
             "@browser" | "browser" => Some(AppCategory::Browser),
             "@others" | "other" | "others" => Some(AppCategory::Other),
             _ => None,
@@ -55,7 +59,8 @@ impl AppCategory {
             AppCategory::GameComp => AppCategory::GameStory,
             AppCategory::GameStory => AppCategory::Music,
             AppCategory::Music => AppCategory::Social,
-            AppCategory::Social => AppCategory::Browser,
+            AppCategory::Social => AppCategory::JustChatting,
+            AppCategory::JustChatting => AppCategory::Browser,
             AppCategory::Browser => AppCategory::Other,
             AppCategory::Other => AppCategory::GameComp,
         }
@@ -67,11 +72,32 @@ impl AppCategory {
             AppCategory::GameStory => 1,
             AppCategory::Music => 2,
             AppCategory::Social => 3,
-            AppCategory::Browser => 4,
-            AppCategory::Other => 5,
+            AppCategory::JustChatting => 4,
+            AppCategory::Browser => 5,
+            AppCategory::Other => 6,
         }
     }
 }
+
+/// Returns built-in executable names for a category (shown in the Categories tab).
+pub fn builtin_exes(cat: AppCategory) -> &'static [&'static str] {
+    match cat {
+        AppCategory::GameComp => COMP_GAME_EXES,
+        AppCategory::GameStory => STORY_GAME_EXES,
+        AppCategory::Music => MUSIC_EXES,
+        AppCategory::Social => SOCIAL_EXES,
+        AppCategory::JustChatting => CHATTING_EXES,
+        AppCategory::Browser => BROWSER_EXES,
+        AppCategory::Other => &[],
+    }
+}
+
+const CHATTING_EXES: &[&str] = &[
+    "discordptb.exe",
+    "guilded.exe",
+    "mumble.exe",
+    "ventrilo.exe",
+];
 
 const MUSIC_EXES: &[&str] = &[
     "spotify.exe",
@@ -188,6 +214,9 @@ pub fn detect_category(
     }
     if SOCIAL_EXES.contains(&lower.as_str()) {
         return AppCategory::Social;
+    }
+    if CHATTING_EXES.contains(&lower.as_str()) {
+        return AppCategory::JustChatting;
     }
     if BROWSER_EXES.contains(&lower.as_str()) {
         return AppCategory::Browser;
@@ -337,13 +366,14 @@ pub fn current_context_key(
             AppCategory::GameStory => "story",
             AppCategory::Music => "music",
             AppCategory::Social => "social",
+            AppCategory::JustChatting => "chatting",
             AppCategory::Browser => "browser",
             AppCategory::Other => "default",
         };
         let rank = match cat {
             AppCategory::GameComp => 5,
             AppCategory::GameStory => 4,
-            AppCategory::Social => 3,
+            AppCategory::Social | AppCategory::JustChatting => 3,
             AppCategory::Music => 2,
             AppCategory::Browser => 1,
             AppCategory::Other => 0,
@@ -375,7 +405,7 @@ pub fn smart_default_mix(context: &str, cat: AppCategory) -> (u8, bool) {
         ("music", AppCategory::Browser) => (40, false),
         ("music", _) => (60, false),
 
-        (_, AppCategory::Social) => (75, false),
+        (_, AppCategory::Social) | (_, AppCategory::JustChatting) => (75, false),
         (_, AppCategory::Music) => (65, false),
         (_, AppCategory::Browser) => (60, false),
         (_, _) => (75, false),

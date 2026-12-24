@@ -11,7 +11,14 @@ pub enum Tab {
     Auto,
     Mixer,
     Modes,
+    Categories,
     Bindings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorTab {
+    Basic,
+    Advanced,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +38,7 @@ pub enum TextField {
     None,
     ModeName,
     CustomRuleExe,
+    CategoryExe,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +55,7 @@ pub struct ModeEditor {
     pub rules: Vec<ModeRule>,
     pub custom_exe_input: String,
     pub scroll_y: f32,
+    pub tab: EditorTab,
 }
 
 impl ModeEditor {
@@ -67,6 +76,7 @@ impl ModeEditor {
             ],
             custom_exe_input: String::new(),
             scroll_y: 0.0,
+            tab: EditorTab::Basic,
         }
     }
 
@@ -84,6 +94,7 @@ impl ModeEditor {
             rules: mode.rules.clone(),
             custom_exe_input: String::new(),
             scroll_y: 0.0,
+            tab: EditorTab::Basic,
         }
     }
 
@@ -224,6 +235,7 @@ pub enum HitAction {
     ResetHistory,
     ToggleAutoTrigger,
     // Mode Editor actions
+    EditorTab(EditorTab),
     EditorCancel,
     EditorSave,
     EditorFocusField(TextField),
@@ -241,6 +253,11 @@ pub enum HitAction {
     EditorRuleSlider(usize),
     EditorRuleMute(usize),
     EditorRuleDelete(usize),
+    // Categories tab actions
+    SelectCategory(String),
+    AssignAppCategory { exe: String, tag: String },
+    RemoveAppCategory(String),
+    AddCustomCategoryExe,
     // Bindings actions
     ToggleInterceptMedia,
     CycleScrollModifier,

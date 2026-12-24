@@ -1,6 +1,6 @@
 [package]
 name = "fader"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "A lightweight Rust Windows app that automatically fades and balances your app volumes based on custom modes—like Competitive, Story, or Discord."
 license = "MIT"

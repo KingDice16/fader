@@ -863,7 +863,11 @@ pub fn resolve_friendly_name(exe: &str, raw_session_name: &str) -> String {
         "vlc.exe" => return "VLC".to_string(),
         "code.exe" => return "VS Code".to_string(),
         "telegram.exe" => return "Telegram".to_string(),
-        "teams.exe" | "ms-teams.exe" => return "Microsoft Teams".to_string(),
+        "whatsapp.exe" => return "WhatsApp".to_string(),
+        "teams.exe" => return "Teams (Classic)".to_string(),
+        "ms-teams.exe" => return "Microsoft Teams".to_string(),
+        "teamspeak.exe" => return "TeamSpeak".to_string(),
+        "ts3client_win64.exe" => return "TeamSpeak 3".to_string(),
         _ => {}
     }
     if !raw_session_name.is_empty() && !raw_session_name.starts_with('@') {

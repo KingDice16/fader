@@ -11,6 +11,7 @@ pub const TARGET_GAME_COMP: &str = "@game_comp";
 pub const TARGET_GAME_STORY: &str = "@game_story";
 pub const TARGET_MUSIC: &str = "@music";
 pub const TARGET_SOCIAL: &str = "@social";
+pub const TARGET_CHATTING: &str = "@chatting";
 pub const TARGET_BROWSER: &str = "@browser";
 pub const SITE_PREFIX: &str = "site:";
 
@@ -254,6 +255,7 @@ impl ModeRule {
             TARGET_GAME_STORY => return "Story Games (@game_story)".to_string(),
             TARGET_MUSIC => return "Music Apps (@music)".to_string(),
             TARGET_SOCIAL => return "Social Apps (@social)".to_string(),
+            TARGET_CHATTING => return "Just Chatting (@chatting)".to_string(),
             TARGET_BROWSER => return "Browsers (@browser)".to_string(),
             _ => {}
         }
