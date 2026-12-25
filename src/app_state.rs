@@ -39,6 +39,7 @@ pub enum TextField {
     ModeName,
     CustomRuleExe,
     CategoryExe,
+    GroupName,
 }
 
 #[derive(Debug, Clone)]
@@ -227,7 +228,10 @@ pub enum HitAction {
     CycleAppCategory { exe: String, path: String },
     GroupMute(String),
     GroupSlider(String),
+    StartRenameGroup(String),
+    SaveGroupToMode(String),
     Ungroup(String),
+    ScrollModeStrip(i32),
     QuickAddToMode { exe: String, label: String, vol: u8, mute: bool },
     // Auto tab actions
     ApplyAutoMix,
@@ -286,7 +290,10 @@ pub enum DragTarget {
     None,
     MasterSlider(RectF),
     AppSlider { key: String, rect: RectF },
-    GroupSlider { members: Vec<String>, rect: RectF },
+    GroupSlider {
+        base_volumes: Vec<(String, f32)>,
+        rect: RectF,
+    },
     AppRow { key: String },
     EditorMasterSlider(RectF),
     EditorRuleSlider { index: usize, rect: RectF },

@@ -2,20 +2,23 @@ use crate::config::{pretty_exe_name, VolumeMode};
 use crate::smart::{ease_out_cubic, is_browser, resolve_mode_rule};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::core::{GUID, Interface, PCWSTR, PWSTR};
+use windows::core::{implement, GUID, Interface, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, MAX_PATH, S_OK};
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
     eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateActive,
-    AudioSessionStateExpired, ERole, IAudioSessionControl2, IAudioSessionEnumerator,
-    IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+    AudioSessionStateExpired, EDataFlow, ERole, IAudioSessionControl2, IAudioSessionEnumerator,
+    IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE,
     DEVICE_STATE_ACTIVE,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -94,7 +97,7 @@ pub enum AudioCommand {
     ToggleAppMute { key: String },
     #[allow(dead_code)]
     SetAppMute { key: String, muted: bool },
-    SetGroupVolume { keys: Vec<String>, volume: f32 },
+    SetGroupVolumes(Vec<(String, f32)>),
     ToggleGroupMute { keys: Vec<String> },
     AdjustForegroundVolume { delta: f32 },
     ToggleForegroundMute,
@@ -139,13 +142,14 @@ pub struct AudioHandle {
 impl AudioHandle {
     pub fn start(ui_hwnd: isize, ui_notify_msg: u32, on_feedback: FeedbackCallback) -> Self {
         let (tx, rx) = mpsc::channel();
+        let wake_tx = tx.clone();
         let snapshot = Arc::new(Mutex::new(AudioSnapshot::default()));
         let snap_worker = Arc::clone(&snapshot);
 
         thread::Builder::new()
             .name("fader-audio".to_string())
             .spawn(move || {
-                audio_worker(rx, snap_worker, ui_hwnd, ui_notify_msg, on_feedback);
+                audio_worker(rx, wake_tx, snap_worker, ui_hwnd, ui_notify_msg, on_feedback);
             })
             .expect("spawn audio worker");
 
@@ -194,8 +198,47 @@ struct FadeJob {
     controls: Vec<ISimpleAudioVolume>,
 }
 
+/// Lock-free COM callback triggered instantly by Windows on headset plug/unplug/default change.
+#[implement(IMMNotificationClient)]
+struct DeviceNotifier {
+    dirty: Arc<AtomicBool>,
+    wake_tx: Sender<AudioCommand>,
+}
+
+impl DeviceNotifier {
+    fn flag(&self) {
+        self.dirty.store(true, Ordering::Release);
+        let _ = self.wake_tx.send(AudioCommand::ForceRefresh);
+    }
+}
+
+impl IMMNotificationClient_Impl for DeviceNotifier_Impl {
+    fn OnDeviceStateChanged(&self, _id: &PCWSTR, _state: DEVICE_STATE) -> windows::core::Result<()> {
+        self.flag();
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        self.flag();
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        self.flag();
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, _flow: EDataFlow, _role: ERole, _id: &PCWSTR) -> windows::core::Result<()> {
+        self.flag();
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _id: &PCWSTR, _key: &PROPERTYKEY) -> windows::core::Result<()> {
+        self.flag();
+        Ok(())
+    }
+}
+
 struct ComAudio {
     enumerator: IMMDeviceEnumerator,
+    notifier: Option<IMMNotificationClient>,
+    device_dirty: Arc<AtomicBool>,
     endpoint_vol: Option<IAudioEndpointVolume>,
     endpoint_meter: Option<IAudioMeterInformation>,
     session_mgr: Option<IAudioSessionManager2>,
@@ -208,11 +251,22 @@ struct ComAudio {
 }
 
 impl ComAudio {
-    unsafe fn new() -> windows::core::Result<Self> {
+    unsafe fn new(wake_tx: Sender<AudioCommand>) -> windows::core::Result<Self> {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let device_dirty = Arc::new(AtomicBool::new(false));
+        let client: IMMNotificationClient = DeviceNotifier {
+            dirty: Arc::clone(&device_dirty),
+            wake_tx,
+        }
+        .into();
+        let registered = enumerator
+            .RegisterEndpointNotificationCallback(&client)
+            .is_ok();
         let mut s = Self {
             enumerator,
+            notifier: if registered { Some(client) } else { None },
+            device_dirty,
             endpoint_vol: None,
             endpoint_meter: None,
             session_mgr: None,
@@ -456,6 +510,11 @@ impl ComAudio {
 
 impl Drop for ComAudio {
     fn drop(&mut self) {
+        if let Some(client) = self.notifier.take() {
+            unsafe {
+                let _ = self.enumerator.UnregisterEndpointNotificationCallback(&client);
+            }
+        }
         for (_, h) in self.icon_cache.drain() {
             if h != 0 {
                 unsafe {
@@ -468,6 +527,7 @@ impl Drop for ComAudio {
 
 fn audio_worker(
     rx: Receiver<AudioCommand>,
+    wake_tx: Sender<AudioCommand>,
     snapshot: Arc<Mutex<AudioSnapshot>>,
     ui_hwnd: isize,
     ui_notify_msg: u32,
@@ -475,7 +535,7 @@ fn audio_worker(
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let mut com = match ComAudio::new() {
+        let mut com = match ComAudio::new(wake_tx) {
             Ok(c) => c,
             Err(e) => {
                 if let Ok(mut s) = snapshot.lock() {
@@ -712,11 +772,11 @@ fn audio_worker(
                         }
                         dirty = true;
                     }
-                    AudioCommand::SetGroupVolume { keys, volume } => {
-                        active_fades.retain(|f| !keys.contains(&f.key));
-                        let clamped = volume.clamp(0.0, 1.0);
-                        for k in &keys {
-                            if let Some(g) = cached_groups.iter().find(|g| &g.info.key == k) {
+                    AudioCommand::SetGroupVolumes(pairs) => {
+                        for (k, volume) in pairs {
+                            active_fades.retain(|f| f.key != k);
+                            let clamped = volume.clamp(0.0, 1.0);
+                            if let Some(g) = cached_groups.iter().find(|g| g.info.key == k) {
                                 for c in &g.controls {
                                     let _ = c.SetMasterVolume(clamped, std::ptr::null());
                                     if clamped > 0.0
@@ -903,9 +963,13 @@ fn audio_worker(
                 dirty = true;
             }
 
-            if last_device_check.elapsed() >= Duration::from_secs(3) {
+            // Instant refresh on IMMNotificationClient event, plus 10s safety net.
+            if com.device_dirty.swap(false, Ordering::AcqRel)
+                || last_device_check.elapsed() >= Duration::from_secs(10)
+            {
                 let _ = com.refresh_device();
                 last_device_check = Instant::now();
+                dirty = true;
             }
 
         // 1. Update foreground + enumerate sessions; notify UI periodically even when hidden

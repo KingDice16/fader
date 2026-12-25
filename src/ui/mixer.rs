@@ -1,6 +1,6 @@
 use super::theme::*;
 use super::AppController;
-use crate::app_state::{DragTarget, HitAction, HitZone, RectF};
+use crate::app_state::{DragTarget, HitAction, HitZone, RectF, TextField};
 use crate::audio::AudioSnapshot;
 use crate::config::{Config, VolumeGroup, WheelTarget};
 use crate::smart::detect_category;
@@ -257,20 +257,58 @@ impl AppController {
             let avg_vol = if count > 0 { sum_v / count as f32 } else { 0.0 };
 
             icon_wheel(r, PAD_X + 12.0, y + 24.0, amber);
+            let is_renaming = self.renaming_group_id.as_deref() == Some(group.id.as_str())
+                && self.focused_field == TextField::GroupName;
+            let name_txt = if is_renaming {
+                format!("{}|", self.group_name_input)
+            } else {
+                group.name.clone()
+            };
+            let name_r = RectF::new(50.0, y + 7.0, WIN_W - 172.0, y + 26.0);
+            if is_renaming {
+                r.fill_round(name_r, 4.0, well);
+                r.stroke_round(name_r, 4.0, amber, 1.0);
+            }
             r.text(
-                &group.name,
-                RectF::new(50.0, y + 7.0, WIN_W - 122.0, y + 26.0),
+                &name_txt,
+                RectF::new(name_r.l + if is_renaming { 4.0 } else { 0.0 }, name_r.t, name_r.r, name_r.b),
                 &r.fmt_body_bold,
                 ink,
             );
             r.text(
                 if is_drop_hov { "Drop to add to group" } else { "Linked group" },
-                RectF::new(50.0, y + 22.0, WIN_W - 122.0, y + 36.0),
+                RectF::new(50.0, y + 22.0, WIN_W - 172.0, y + 36.0),
                 &r.fmt_mono,
                 amber,
             );
 
             let can_hit = y + 8.0 >= list_top - 8.0 && y + 32.0 <= bot + 8.0;
+            // Save group member levels into active mode (+)
+            let save_r = RectF::new(WIN_W - 168.0, y + 8.0, WIN_W - 144.0, y + 30.0);
+            if save_r.contains(self.hover_x, self.hover_y) {
+                r.fill_round(save_r, RAD_CTRL, hover);
+            }
+            icon_plus(r, (save_r.l + save_r.r) * 0.5, (save_r.t + save_r.b) * 0.5, 4.0, ink_dim);
+            if can_hit {
+                self.hit_zones.push(HitZone {
+                    rect: save_r,
+                    action: HitAction::SaveGroupToMode(group.id.clone()),
+                });
+            }
+
+            // Rename group (pencil)
+            let ren_r = RectF::new(WIN_W - 142.0, y + 8.0, WIN_W - 118.0, y + 30.0);
+            if ren_r.contains(self.hover_x, self.hover_y) || is_renaming {
+                r.fill_round(ren_r, RAD_CTRL, if is_renaming { amber_soft } else { hover });
+            }
+            icon_pencil(r, (ren_r.l + ren_r.r) * 0.5, (ren_r.t + ren_r.b) * 0.5, if is_renaming { amber } else { ink_dim });
+            if can_hit {
+                self.hit_zones.push(HitZone {
+                    rect: ren_r,
+                    action: HitAction::StartRenameGroup(group.id.clone()),
+                });
+            }
+
             let ug_r = RectF::new(WIN_W - 116.0, y + 8.0, WIN_W - 90.0, y + 30.0);
             if ug_r.contains(self.hover_x, self.hover_y) {
                 r.fill_round(ug_r, RAD_CTRL, red_soft);

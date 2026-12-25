@@ -360,6 +360,28 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - x).powi(3)
 }
 
+/// Adjusts a linked group's member volumes toward `target` while preserving their relative offsets.
+/// Uses the current average volume as the anchor; if all members are at 0%, moves all to `target`.
+pub fn scale_group_volumes(members: &[(String, f32)], target: f32) -> Vec<(String, f32)> {
+    if members.is_empty() {
+        return Vec::new();
+    }
+    let clamped_target = target.clamp(0.0, 1.0);
+    let avg: f32 = members.iter().map(|(_, v)| v.clamp(0.0, 1.0)).sum::<f32>() / members.len() as f32;
+    let delta = clamped_target - avg;
+    members
+        .iter()
+        .map(|(k, v)| {
+            let next = if avg < 0.005 {
+                clamped_target
+            } else {
+                (v.clamp(0.0, 1.0) + delta).clamp(0.0, 1.0)
+            };
+            (k.clone(), next)
+        })
+        .collect()
+}
+
 /// Computes the active context string for Auto-Mix history learning based on highest-priority open app.
 pub fn current_context_key(
     running_apps: &[(String, String)], // (exe_name, exe_path)
@@ -544,6 +566,36 @@ mod tests {
         assert_eq!(ease_out_cubic(1.0), 1.0);
         assert_eq!(ease_out_cubic(2.0), 1.0);
         assert!(ease_out_cubic(0.5) > 0.8);
+    }
+
+    #[test]
+    fn scale_group_volumes_preserves_relative_offsets() {
+        let members = vec![
+            ("edge.exe".to_string(), 0.60),
+            ("spotify.exe".to_string(), 0.40),
+        ];
+        // Shift average (0.50) up to 0.70 -> +0.20 each, keeping 0.20 offset
+        let out = scale_group_volumes(&members, 0.70);
+        assert!((out[0].1 - 0.80).abs() < 0.001);
+        assert!((out[1].1 - 0.60).abs() < 0.001);
+
+        // From all zero, move uniformly to target
+        let zeroed = vec![("a.exe".to_string(), 0.0), ("b.exe".to_string(), 0.0)];
+        let out_z = scale_group_volumes(&zeroed, 0.50);
+        assert!((out_z[0].1 - 0.50).abs() < 0.001);
+        assert!((out_z[1].1 - 0.50).abs() < 0.001);
+    }
+
+    #[test]
+    fn history_tracks_real_muted_state() {
+        let mut cfg = Config::default();
+        record_usage_sample(&mut cfg, "comp", "spotify.exe", 0, true);
+        record_usage_sample(&mut cfg, "comp", "spotify.exe", 0, true);
+        record_usage_sample(&mut cfg, "comp", "spotify.exe", 0, true);
+        let (v, m, n) = suggest_for_app(&cfg, "comp", "spotify.exe", AppCategory::Music);
+        assert_eq!(v, 0);
+        assert!(m);
+        assert_eq!(n, 3);
     }
 
     #[test]

@@ -14,6 +14,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Overflow/scrollable mode bank strip for >5 custom modes.
 - GitHub Actions workflow to build & attach Windows release `.exe` automatically on `v*` tags.
 
+## [0.5.0] - 2026-12-25
+
+### Added
+- **Instant device hot-plug (`IMMNotificationClient`):** Registers a lock-free Windows audio endpoint notification callback so plugging/unplugging a headset or changing the default device refreshes immediately (instead of polling every 3s), with a 10s safety fallback.
+- **Richer Volume Groups:** Dragging a linked group slider now preserves relative volume offsets across members (`scale_group_volumes`). Added inline group **rename** (pencil icon → `Enter`) and one-click **save group to active mode** (`+`) directly on group rows.
+- **Scrollable mode bank strip:** Supports more than 5 modes cleanly with horizontal clipping, mouse-wheel scrolling over the strip, and `<` / `>` arrows when modes overflow.
+- **Dynamic mixed-DPI scaling (`WM_DPICHANGED`):** Rebuilds the Direct2D/DirectWrite renderer at the monitor's exact DPI when moving across monitors or opening the flyout (`GetDpiForWindow`).
+- **GitHub Actions CI/CD (`.github/workflows/ci-release.yml`):** Automatically runs `cargo test --locked` and `cargo build --release --locked` on `windows-latest`, and attaches `fader.exe` to GitHub Releases on `v*` tags.
+- Added 2 unit tests (`scale_group_volumes_preserves_relative_offsets`, `history_tracks_real_muted_state`) — **13/13 passing**.
+
+### Fixed
+- **State/history gaps:** Slider drags now record the app's real `muted` state on release, mute toggles record directly into Auto-Mix history, and `GroupSlider` drags record each member's updated offset-preserved level.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added
@@ -57,7 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added GitHub-ready `CHANGELOG.md` and `BACKLOG.md` tracking workflow.
 
 ### Changed
-- Redesigned entire flyout UI, OSD toast, and system tray icon into a warm matte graphite (`#141412`) and Studio Amber (`#F0A830`) hardware-console aesthetic using `unslop-anything` guidelines.
+- Redesigned entire flyout UI, OSD toast, and system tray icon into a warm matte graphite (`#141412`) and Studio Amber (`#F0A830`) hardware-console aesthetic.
 - Replaced card-per-row bordered boxes and decorative status dots with hairline-separated horizontal fader strips, calibrated tick marks, live segmented VU peak LED bars, and machined rectangular fader caps.
 - Replaced text-in-box pseudo-icons (`SPK`, `WHL`, `PIN`, `Dup`, `M`, `S`) with consistent 1.5px stroke Direct2D vector icons.
 - Replaced duplicate active-mode pill in the header with a clean single underline scene-bank strip fitting all 4 default modes (`Balanced`, `Competitive`, `Story`, `Chill`).
